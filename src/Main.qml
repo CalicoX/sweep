@@ -591,7 +591,6 @@ ApplicationWindow {
                                         RowLayout {
                                             Layout.fillWidth: true
                                             ColumnLayout {
-                                                Layout.fillWidth: true
                                                 spacing: 2
                                                 Text { text: qsTr("Smart Scan"); color: win.textDim; font.pixelSize: 11 }
                                                 Text {
@@ -601,6 +600,7 @@ ApplicationWindow {
                                                     font.weight: Font.Medium
                                                 }
                                             }
+                                            Item { Layout.fillWidth: true }
                                             PillButton {
                                                 objectName: "scanButton"
                                                 enabled: !backend.scanning && !backend.cleaning
@@ -699,8 +699,10 @@ ApplicationWindow {
 
                                     // Left compact module list on white background
                                     ColumnLayout {
-                                        Layout.fillWidth: true
-                                        Layout.preferredWidth: win.width >= 780 ? 340 : -1
+                                        Layout.fillWidth: win.width < 780
+                                        Layout.preferredWidth: win.width >= 780 ? 330 : -1
+                                        Layout.maximumWidth: win.width >= 780 ? 360 : -1
+                                        Layout.alignment: Qt.AlignTop
                                         spacing: 4
 
                                         Repeater {
@@ -771,8 +773,8 @@ ApplicationWindow {
                                     // Right embedded DARK detail card inside the white panel!
                                     Rectangle {
                                         Layout.fillWidth: true
-                                        Layout.fillHeight: true
-                                        implicitHeight: 230
+                                        Layout.preferredHeight: 236
+                                        Layout.minimumWidth: win.width >= 780 ? 320 : 0
                                         radius: 22
                                         color: "#14171d"
 
