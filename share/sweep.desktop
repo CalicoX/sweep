@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Sweep
+Name[zh_CN]=Sweep 清理优化
+Comment=Clean caches, find large files, and monitor system health
+Comment[zh_CN]=清理系统缓存、发现大文件与监控系统健康
+Exec=sweep
+Icon=sweep
+Terminal=false
+Categories=System;Utility;
+Keywords=clean;cleanup;cache;optimize;lemon;disk;health;
+StartupWMClass=sweep
