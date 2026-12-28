@@ -1,7 +1,9 @@
 #include "backend.h"
 
 #include <QClipboard>
+#include <QCryptographicHash>
 #include <QDesktopServices>
+#include <QSaveFile>
 #include <QDir>
 #include <QDirIterator>
 #include <QEventLoopLocker>
@@ -625,5 +627,358 @@ void Backend::copyCommand(const QString &command) {
     if (QClipboard *cb = QGuiApplication::clipboard()) {
         cb->setText(command);
         setStatus(tr("Command copied to clipboard"));
+    }
+}
+
+// ---------- Lemon Modules: Startup, Duplicates, Apps, Privacy ----------
+
+QVariantMap Backend::parseDesktopEntry(const QString &content, const QString &path) {
+    QString name;
+    QString exec;
+    QString comment;
+    bool hidden = false;
+    bool inDesktopSection = false;
+
+    for (const QString &raw : content.split('\n')) {
+        const QString line = raw.trimmed();
+        if (line.startsWith('[')) {
+            inDesktopSection = (line == "[Desktop Entry]");
+            continue;
+        }
+        if (!inDesktopSection || line.isEmpty() || line.startsWith('#'))
+            continue;
+        if (line.startsWith("Name=") && name.isEmpty())
+            name = line.mid(5).trimmed();
+        else if (line.startsWith("Exec=") && exec.isEmpty())
+            exec = line.mid(5).trimmed();
+        else if (line.startsWith("Comment=") && comment.isEmpty())
+            comment = line.mid(8).trimmed();
+        else if (line.startsWith("Hidden="))
+            hidden = (line.mid(7).trimmed().toLower() == "true");
+    }
+
+    if (name.isEmpty())
+        name = QFileInfo(path).completeBaseName();
+
+    return {
+        {"name", name},
+        {"exec", exec},
+        {"comment", comment},
+        {"path", path},
+        {"enabled", !hidden}
+    };
+}
+
+QString Backend::setDesktopHidden(const QString &content, bool hidden) {
+    const QString flag = hidden ? "Hidden=true" : "Hidden=false";
+    QStringList lines = content.split('\n');
+    bool inDesktop = false;
+    bool replaced = false;
+    int insertIdx = -1;
+
+    for (int i = 0; i < lines.size(); ++i) {
+        const QString t = lines[i].trimmed();
+        if (t.startsWith('[')) {
+            if (inDesktop && insertIdx < 0)
+                insertIdx = i;
+            inDesktop = (t == "[Desktop Entry]");
+            continue;
+        }
+        if (inDesktop && t.startsWith("Hidden=")) {
+            lines[i] = flag;
+            replaced = true;
+            break;
+        }
+    }
+
+    if (!replaced) {
+        if (insertIdx >= 0) {
+            lines.insert(insertIdx, flag);
+        } else if (lines.contains("[Desktop Entry]")) {
+            lines.append(flag);
+        } else {
+            lines.prepend(flag);
+            lines.prepend("[Desktop Entry]");
+        }
+    }
+    return lines.join('\n');
+}
+
+void Backend::refreshStartup() {
+    QVariantList items;
+    QDir autostart(m_homeDir + "/.config/autostart");
+    if (autostart.exists()) {
+        for (const QFileInfo &fi : autostart.entryInfoList({"*.desktop"}, QDir::Files, QDir::Name)) {
+            QFile f(fi.absoluteFilePath());
+            if (!f.open(QIODevice::ReadOnly))
+                continue;
+            items.append(parseDesktopEntry(QString::fromUtf8(f.readAll()), fi.absoluteFilePath()));
+        }
+    }
+    m_startupItems = items;
+    emit startupChanged();
+}
+
+void Backend::setAutostartEnabled(const QString &path, bool enabled) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        setStatus(tr("Could not read startup item"), true);
+        return;
+    }
+    const QString updated = setDesktopHidden(QString::fromUtf8(f.readAll()), !enabled);
+    f.close();
+
+    QSaveFile out(path);
+    out.setDirectWriteFallback(false);
+    if (!out.open(QIODevice::WriteOnly) || out.write(updated.toUtf8()) < 0 || !out.commit()) {
+        setStatus(tr("Could not update startup item"), true);
+        return;
+    }
+    refreshStartup();
+    setStatus(enabled ? tr("Startup item enabled") : tr("Startup item disabled"));
+}
+
+namespace {
+QByteArray sha256OfFile(const QString &path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!hash.addData(&f))
+        return {};
+    return hash.result().toHex();
+}
+} // namespace
+
+QVariantList Backend::findDuplicateGroups(const QString &rootDir, qint64 minBytes) {
+    QHash<qint64, QStringList> bySize;
+    const QStringList skip{"/.cache/", "/.local/share/Trash/", "/.local/share/Steam/",
+                           "/node_modules/", "/.git/", "/.cargo/", "/.rustup/"};
+
+    QDirIterator it(rootDir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    int visited = 0;
+    while (it.hasNext() && visited < 80000) {
+        it.next();
+        ++visited;
+        const QString p = it.filePath();
+        bool ignored = false;
+        for (const QString &s : skip) {
+            if (p.contains(s)) {
+                ignored = true;
+                break;
+            }
+        }
+        if (ignored)
+            continue;
+        const qint64 sz = it.fileInfo().size();
+        if (sz >= minBytes)
+            bySize[sz].append(p);
+    }
+
+    QVariantList groups;
+    for (auto itSz = bySize.cbegin(); itSz != bySize.cend(); ++itSz) {
+        if (itSz.value().size() < 2)
+            continue;
+        QHash<QByteArray, QStringList> byHash;
+        for (const QString &path : itSz.value()) {
+            const QByteArray digest = sha256OfFile(path);
+            if (!digest.isEmpty())
+                byHash[digest].append(path);
+        }
+        for (auto itH = byHash.cbegin(); itH != byHash.cend(); ++itH) {
+            if (itH.value().size() < 2)
+                continue;
+            const qint64 sz = itSz.key();
+            const qint64 savings = sz * (itH.value().size() - 1);
+            QVariantList files;
+            for (const QString &p : itH.value()) {
+                QFileInfo fi(p);
+                files.append(QVariantMap{
+                    {"path", p},
+                    {"name", fi.fileName()},
+                    {"folder", fi.absolutePath()}
+                });
+            }
+            groups.append(QVariantMap{
+                {"hash", QString::fromLatin1(itH.key().left(10))},
+                {"sizeBytes", sz},
+                {"sizeText", Backend::formatBytes(sz)},
+                {"savingsBytes", savings},
+                {"savingsText", Backend::formatBytes(savings)},
+                {"files", files}
+            });
+        }
+    }
+
+    std::sort(groups.begin(), groups.end(), [](const QVariant &a, const QVariant &b) {
+        return a.toMap().value("savingsBytes").toLongLong() > b.toMap().value("savingsBytes").toLongLong();
+    });
+    return groups;
+}
+
+void Backend::scanDuplicates() {
+    if (m_scanningDuplicates)
+        return;
+    m_scanningDuplicates = true;
+    emit duplicatesChanged();
+    setStatus(tr("Scanning for duplicate files..."));
+
+    // Focus on user content folders first for speed and relevance.
+    const QString target = QFileInfo::exists(m_homeDir + "/Downloads")
+        ? m_homeDir + "/Downloads"
+        : m_homeDir;
+    auto locker = std::make_shared<QEventLoopLocker>();
+
+    std::thread([this, target, locker]() {
+        const QVariantList groups = findDuplicateGroups(target, 1024LL * 1024LL);
+        qint64 savings = 0;
+        for (const QVariant &g : groups)
+            savings += g.toMap().value("savingsBytes").toLongLong();
+
+        QMetaObject::invokeMethod(this, [this, groups, savings]() {
+            m_duplicateGroups = groups;
+            m_duplicateSavingsBytes = savings;
+            m_scanningDuplicates = false;
+            emit duplicatesChanged();
+            setStatus(tr("Found %1 duplicate groups").arg(groups.size()));
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void Backend::trashDuplicate(const QString &path) {
+    if (!QFileInfo::exists(path))
+        return;
+    if (!QFile::moveToTrash(path)) {
+        setStatus(tr("Could not move file to Trash"), true);
+        return;
+    }
+    QVariantList nextGroups;
+    qint64 savings = 0;
+    for (const QVariant &gv : m_duplicateGroups) {
+        QVariantMap g = gv.toMap();
+        QVariantList nextFiles;
+        for (const QVariant &fv : g.value("files").toList()) {
+            if (fv.toMap().value("path").toString() != path)
+                nextFiles.append(fv);
+        }
+        if (nextFiles.size() >= 2) {
+            const qint64 sz = g.value("sizeBytes").toLongLong();
+            const qint64 gs = sz * (nextFiles.size() - 1);
+            g["files"] = nextFiles;
+            g["savingsBytes"] = gs;
+            g["savingsText"] = formatBytes(gs);
+            savings += gs;
+            nextGroups.append(g);
+        }
+    }
+    m_duplicateGroups = nextGroups;
+    m_duplicateSavingsBytes = savings;
+    emit duplicatesChanged();
+    setStatus(tr("Moved file to Trash"));
+}
+
+QVariantList Backend::parsePacmanApps(const QString &text, const QString &homeDir) {
+    QVariantList apps;
+    for (const QString &raw : text.split('\n', Qt::SkipEmptyParts)) {
+        const QStringList parts = raw.split('\t');
+        if (parts.isEmpty())
+            continue;
+        const QString name = parts.at(0).trimmed();
+        if (name.isEmpty())
+            continue;
+        const qint64 sizeBytes = parts.size() >= 2 ? parts.at(1).toLongLong() : 0;
+        const QString desc = parts.size() >= 3 ? parts.at(2).trimmed() : QString();
+
+        int residueDirs = 0;
+        for (const QString &base : {homeDir + "/.config/" + name, homeDir + "/.cache/" + name, homeDir + "/.local/share/" + name}) {
+            if (QFileInfo::exists(base))
+                ++residueDirs;
+        }
+        apps.append(QVariantMap{
+            {"name", name},
+            {"sizeBytes", sizeBytes},
+            {"sizeText", formatBytes(sizeBytes)},
+            {"description", desc},
+            {"residueCount", residueDirs},
+            {"uninstallCommand", "sudo pacman -Rns " + name}
+        });
+    }
+    std::sort(apps.begin(), apps.end(), [](const QVariant &a, const QVariant &b) {
+        return a.toMap().value("sizeBytes").toLongLong() > b.toMap().value("sizeBytes").toLongLong();
+    });
+    return apps;
+}
+
+void Backend::refreshApps() {
+    const QString home = m_homeDir;
+    runShellAsync(
+        "if command -v expac >/dev/null 2>&1; then "
+        "expac -Q '%n\\t%m\\t%d' $(pacman -Qeq 2>/dev/null) 2>/dev/null | head -n 120; "
+        "else pacman -Qeq 2>/dev/null | head -n 120; fi",
+        [this, home](int code, const QString &out) {
+            if (code == 0) {
+                m_installedApps = parsePacmanApps(out, home);
+                emit appsChanged();
+            }
+        });
+}
+
+void Backend::refreshPrivacy() {
+    QVariantList items;
+    const QString recentFile = m_homeDir + "/.local/share/recently-used.xbel";
+    if (QFileInfo::exists(recentFile)) {
+        const qint64 sz = QFileInfo(recentFile).size();
+        items.append(QVariantMap{
+            {"id", "recent"},
+            {"name", "Recently Used Files"},
+            {"description", "~/.local/share/recently-used.xbel"},
+            {"sizeText", formatBytes(sz)},
+            {"cleanable", true}
+        });
+    }
+    const QString trashDir = m_homeDir + "/.local/share/Trash/files";
+    if (QFileInfo::exists(trashDir)) {
+        const qint64 sz = dirSizeBytes(trashDir);
+        if (sz > 0) {
+            items.append(QVariantMap{
+                {"id", "trash"},
+                {"name", "Trash Bin"},
+                {"description", "~/.local/share/Trash/files"},
+                {"sizeText", formatBytes(sz)},
+                {"cleanable", true}
+            });
+        }
+    }
+    const QString bashHist = m_homeDir + "/.bash_history";
+    if (QFileInfo::exists(bashHist)) {
+        items.append(QVariantMap{
+            {"id", "bash_history"},
+            {"name", "Shell History (read-only)"},
+            {"description", "~/.bash_history"},
+            {"sizeText", formatBytes(QFileInfo(bashHist).size())},
+            {"cleanable", false}
+        });
+    }
+    m_privacyItems = items;
+    emit privacyChanged();
+}
+
+void Backend::cleanPrivacyItem(const QString &id) {
+    if (id == "recent") {
+        QFile::remove(m_homeDir + "/.local/share/recently-used.xbel");
+        refreshPrivacy();
+        setStatus(tr("Cleared recent files history"));
+    } else if (id == "trash") {
+        clearDirectoryContents(m_homeDir + "/.local/share/Trash/files");
+        clearDirectoryContents(m_homeDir + "/.local/share/Trash/info");
+        refreshPrivacy();
+        setStatus(tr("Emptied Trash"));
+    }
+}
+
+void Backend::clearClipboard() {
+    if (QClipboard *cb = QGuiApplication::clipboard()) {
+        cb->clear();
+        setStatus(tr("Clipboard cleared"));
     }
 }

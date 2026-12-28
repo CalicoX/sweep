@@ -43,6 +43,14 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList topProcesses READ topProcesses NOTIFY healthChanged)
     Q_PROPERTY(QStringList failedUnits READ failedUnits NOTIFY healthChanged)
 
+    // Lemon modules: Startup Items, Duplicates, Uninstaller, Privacy
+    Q_PROPERTY(QVariantList startupItems READ startupItems NOTIFY startupChanged)
+    Q_PROPERTY(bool scanningDuplicates READ scanningDuplicates NOTIFY duplicatesChanged)
+    Q_PROPERTY(QVariantList duplicateGroups READ duplicateGroups NOTIFY duplicatesChanged)
+    Q_PROPERTY(qint64 duplicateSavingsBytes READ duplicateSavingsBytes NOTIFY duplicatesChanged)
+    Q_PROPERTY(QVariantList installedApps READ installedApps NOTIFY appsChanged)
+    Q_PROPERTY(QVariantList privacyItems READ privacyItems NOTIFY privacyChanged)
+
 public:
     explicit Backend(const QString &homeOverride = {}, QObject *parent = nullptr);
 
@@ -75,6 +83,13 @@ public:
     QVariantList topProcesses() const { return m_topProcesses; }
     QStringList failedUnits() const { return m_failedUnits; }
 
+    QVariantList startupItems() const { return m_startupItems; }
+    bool scanningDuplicates() const { return m_scanningDuplicates; }
+    QVariantList duplicateGroups() const { return m_duplicateGroups; }
+    qint64 duplicateSavingsBytes() const { return m_duplicateSavingsBytes; }
+    QVariantList installedApps() const { return m_installedApps; }
+    QVariantList privacyItems() const { return m_privacyItems; }
+
     Q_INVOKABLE void startScan();
     Q_INVOKABLE void toggleCleanupItem(const QString &id, bool selected);
     Q_INVOKABLE void selectAllUserCleanup(bool selected);
@@ -88,6 +103,22 @@ public:
     Q_INVOKABLE void clearStatus();
     Q_INVOKABLE QString formatSize(qint64 bytes) const { return formatBytes(bytes); }
 
+    // Startup Items
+    Q_INVOKABLE void refreshStartup();
+    Q_INVOKABLE void setAutostartEnabled(const QString &path, bool enabled);
+
+    // Duplicate Finder
+    Q_INVOKABLE void scanDuplicates();
+    Q_INVOKABLE void trashDuplicate(const QString &path);
+
+    // Apps / Uninstaller
+    Q_INVOKABLE void refreshApps();
+
+    // Privacy
+    Q_INVOKABLE void refreshPrivacy();
+    Q_INVOKABLE void cleanPrivacyItem(const QString &id);
+    Q_INVOKABLE void clearClipboard();
+
     // Pure helpers (unit-tested)
     static QString formatBytes(qint64 bytes);
     static QVariantMap parseMemInfo(const QString &text);
@@ -96,6 +127,10 @@ public:
     static qint64 parseJournalUsageBytes(const QString &output);
     static bool isSafeUserCachePath(const QString &path, const QString &homeDir);
     static int computeHealthScore(double memUsedPct, double diskUsedPct, qint64 reclaimableBytes, int failedCount);
+    static QVariantMap parseDesktopEntry(const QString &content, const QString &path);
+    static QString setDesktopHidden(const QString &content, bool hidden);
+    static QVariantList parsePacmanApps(const QString &text, const QString &homeDir);
+    static QVariantList findDuplicateGroups(const QString &rootDir, qint64 minBytes = 1024);
 
 signals:
     void stateChanged();
@@ -103,6 +138,10 @@ signals:
     void cleanupChanged();
     void filesChanged();
     void healthChanged();
+    void startupChanged();
+    void duplicatesChanged();
+    void appsChanged();
+    void privacyChanged();
 
 private:
     void setStatus(const QString &text, bool isError = false);
@@ -139,4 +178,11 @@ private:
     QVariantList m_topProcesses;
     QStringList m_failedUnits;
     int m_healthScore = 100;
+
+    QVariantList m_startupItems;
+    bool m_scanningDuplicates = false;
+    QVariantList m_duplicateGroups;
+    qint64 m_duplicateSavingsBytes = 0;
+    QVariantList m_installedApps;
+    QVariantList m_privacyItems;
 };

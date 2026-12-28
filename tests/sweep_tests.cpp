@@ -240,6 +240,44 @@ private slots:
         QVERIFY(Backend::computeHealthScore(92.0, 95.0, 25LL * 1024 * 1024 * 1024, 2) < 50);
     }
 
+    void desktopEntryParseAndToggleHidden() {
+        const QString desktop = "[Desktop Entry]\nName=FooApp\nExec=foo --tray\nComment=Helper\n";
+        const QVariantMap entry = Backend::parseDesktopEntry(desktop, "/tmp/foo.desktop");
+        QCOMPARE(entry["name"].toString(), QString("FooApp"));
+        QCOMPARE(entry["enabled"].toBool(), true);
+
+        const QString hidden = Backend::setDesktopHidden(desktop, true);
+        QCOMPARE(Backend::parseDesktopEntry(hidden, "/tmp/foo.desktop")["enabled"].toBool(), false);
+
+        const QString shown = Backend::setDesktopHidden(hidden, false);
+        QCOMPARE(Backend::parseDesktopEntry(shown, "/tmp/foo.desktop")["enabled"].toBool(), true);
+    }
+
+    void duplicateGroupsFindsIdenticalFiles() {
+        QTemporaryDir dir;
+        const QByteArray payload(2048, 'Z');
+        QVERIFY(write(dir.filePath("a.bin"), payload));
+        QVERIFY(write(dir.filePath("b.bin"), payload));
+        QVERIFY(write(dir.filePath("unique.bin"), QByteArray(2048, 'Q')));
+
+        const QVariantList groups = Backend::findDuplicateGroups(dir.path(), 1024);
+        QCOMPARE(groups.size(), 1);
+        QCOMPARE(groups.first().toMap()["files"].toList().size(), 2);
+        QCOMPARE(groups.first().toMap()["savingsBytes"].toLongLong(), 2048LL);
+    }
+
+    void parsePacmanAppsCountsResidueDirs() {
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath(".config/demo"));
+        QVERIFY(QDir(home.path()).mkpath(".cache/demo"));
+        const QString out = "demo\t10485760\tDemo app\nother\t2048\tOther tool\n";
+        const QVariantList apps = Backend::parsePacmanApps(out, home.path());
+        QCOMPARE(apps.size(), 2);
+        QCOMPARE(apps.at(0).toMap()["name"].toString(), QString("demo"));
+        QCOMPARE(apps.at(0).toMap()["residueCount"].toInt(), 2);
+        QCOMPARE(apps.at(0).toMap()["uninstallCommand"].toString(), QString("sudo pacman -Rns demo"));
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -458,6 +496,13 @@ private slots:
         QVERIFY(button);
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
+
+        // Responsive compact mode shows the menu button below 720px width.
+        window->resize(500, 620);
+        QTRY_VERIFY(window->property("compactMode").toBool());
+        auto *menuBtn = item(window->contentItem(), "menuButton");
+        QVERIFY(menuBtn);
+        QVERIFY(menuBtn->isVisible());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');
