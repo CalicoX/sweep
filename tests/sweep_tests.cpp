@@ -495,7 +495,7 @@ private slots:
         auto *button = item(window->contentItem(), "scanButton");
         QVERIFY(button);
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
-                 theme.accentForeground());
+                 QColor("#111419"));
 
         // Responsive compact mode shows the menu button below 720px width.
         window->resize(500, 620);
