@@ -27,6 +27,12 @@
 #include <memory>
 #include <thread>
 
+#include <fcntl.h>
+#include <linux/openat2.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 namespace {
 
 qint64 dirSizeBytes(const QString &path) {
@@ -48,6 +54,8 @@ bool clearDirectoryContents(const QString &path) {
     QDir dir(path);
     if (!dir.exists())
         return true;
+    if (dir.canonicalPath() != dir.absolutePath())
+        return false;
     bool ok = true;
     const QFileInfoList entries = dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
     for (const QFileInfo &entry : entries) {
@@ -65,34 +73,105 @@ bool clearDirectoryContents(const QString &path) {
 
 struct CleanupSpec {
     QString id;
-    QString name;
-    QString description;
+    QString impact;
     QStringList relPaths;
-    bool defaultSelected;
-    bool systemOnly;
-    QString commandHint;
 };
 
+QStringList displayPaths(QStringList paths, const QString &home) {
+    for (auto &path : paths)
+        if (path.startsWith(home + '/'))
+            path.replace(0, home.size(), "~");
+    return paths;
+}
+
+// The order is intentional. Only standard, regenerable previews are suggested.
+// In particular, yay can contain local edits and uv can back active environments.
 QList<CleanupSpec> cleanupSpecs() {
     return {
-        {"yay", "AUR build cache (yay)", "~/.cache/yay", {".cache/yay"}, true, false, "yay -Sc"},
-        {"uv", "Python cache (uv)", "~/.cache/uv", {".cache/uv"}, true, false, "uv cache prune"},
-        {"thumbnails", "Thumbnails", "~/.cache/thumbnails", {".cache/thumbnails"}, true, false, ""},
-        {"browsers", "Browser caches", "~/.cache/google-chrome, chromium", {".cache/google-chrome", ".cache/chromium"}, false, false, ""},
-        {"mise", "Runtime cache (mise)", "~/.cache/mise", {".cache/mise"}, false, false, ""},
-        {"dev_tools", "Dev & app caches", "electron, puppeteer, copilot, updaters",
-         {".cache/electron", ".cache/puppeteer", ".cache/copilot", ".cache/@zcodedesktop-updater", ".cache/codex-runtimes"},
-         false, false, ""},
-        {"omarchy", "Omarchy cache", "~/.cache/omarchy", {".cache/omarchy"}, false, false, ""},
-        {"pacman", "Package cache (pacman)", "/var/cache/pacman/pkg", {}, false, true, "sudo paccache -rk2"},
-        {"journal", "System logs (journald)", "Archived systemd journal logs", {}, false, true, "sudo journalctl --vacuum-time=14d"}
+        {"thumbnails", "low", {".cache/thumbnails"}},
+        {"browsers", "network", {".cache/google-chrome", ".cache/chromium"}},
+        {"mise", "network", {".cache/mise"}},
+        {"yay", "keep", {".cache/yay"}},
+        {"uv", "keep", {".cache/uv"}},
+        {"dev_tools", "keep", {".cache/electron", ".cache/puppeteer", ".cache/copilot",
+                               ".cache/@zcodedesktop-updater", ".cache/codex-runtimes"}},
+        {"omarchy", "keep", {".cache/omarchy"}},
+        {"pacman", "system", {}},
+        {"journal", "system", {}}
     };
+}
+
+// A scan retains a small signature per directory. The file list is only
+// needed during cleanup, when we compare it to the reviewed signature.
+struct CacheFile {
+    QByteArray path;
+    qint64 bytes;
+    quint64 inode;
+    timespec changed;
+};
+
+struct CacheListing {
+    qint64 bytes = 0;
+    QByteArray signature;
+    QList<CacheFile> files;
+};
+
+CacheListing listCache(const QString &path, bool thumbnails, bool forRemoval = false) {
+    static const QRegularExpression preview(
+        R"(^(normal|large|x-large|xx-large)/[a-fA-F0-9]{32}\.png$)");
+    CacheListing result;
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    QDirIterator it(path, QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString name = it.next().mid(path.size() + 1);
+        if (thumbnails && !preview.match(name).hasMatch())
+            continue;
+        const QByteArray native = QFile::encodeName(it.filePath());
+        struct stat info {};
+        if (::lstat(native.constData(), &info) || !S_ISREG(info.st_mode))
+            continue;
+        result.bytes += info.st_size;
+        hash.addData(native + '\0');
+        hash.addData(QByteArray::number(info.st_ino) + '/' + QByteArray::number(info.st_size) + '/'
+                     + QByteArray::number(info.st_ctim.tv_sec) + '/' + QByteArray::number(info.st_ctim.tv_nsec) + '\0');
+        if (forRemoval)
+            result.files.append(CacheFile{native, info.st_size, info.st_ino, info.st_ctim});
+    }
+    result.signature = hash.result();
+    return result;
+}
+
+// Pin the parent before unlinking. An intermediate folder replaced by a
+// symlink or a mount after scanning must never redirect the deletion.
+bool removeReviewedFile(int homeFd, const QByteArray &prefix, const CacheFile &file) {
+    if (homeFd < 0 || !file.path.startsWith(prefix))
+        return false;
+    const auto relative = file.path.mid(prefix.size());
+    const auto slash = relative.lastIndexOf('/');
+    if (slash < 1)
+        return false;
+    const auto parent = relative.left(slash);
+    const auto name = relative.mid(slash + 1);
+    struct open_how how {};
+    how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV;
+    const int fd = ::syscall(SYS_openat2, homeFd, parent.constData(), &how, sizeof(how));
+    if (fd < 0)
+        return false;
+    struct stat now {};
+    const bool ok = ::fstatat(fd, name.constData(), &now, AT_SYMLINK_NOFOLLOW) == 0
+        && S_ISREG(now.st_mode) && now.st_ino == file.inode && now.st_size == file.bytes
+        && now.st_ctim.tv_sec == file.changed.tv_sec && now.st_ctim.tv_nsec == file.changed.tv_nsec
+        && ::unlinkat(fd, name.constData(), 0) == 0;
+    ::close(fd);
+    return ok;
 }
 
 } // namespace
 
 Backend::Backend(const QString &homeOverride, QObject *parent)
-    : QObject(parent), m_homeDir(homeOverride.isEmpty() ? QDir::homePath() : homeOverride) {
+    : QObject(parent), m_homeDir(homeOverride.isEmpty() ? QDir::homePath() : homeOverride), m_updates(m_homeDir) {
+    connect(&m_updates, &SoftwareUpdates::changed, this, &Backend::stateChanged);
     m_statusTimer.setSingleShot(true);
     m_statusTimer.setInterval(4500);
     connect(&m_statusTimer, &QTimer::timeout, this, &Backend::clearStatus);
@@ -111,13 +190,11 @@ Backend::Backend(const QString &homeOverride, QObject *parent)
 
     connect(&m_healthTimer, &QTimer::timeout, this, &Backend::refreshHealth);
     connect(&m_autoScanTimer, &QTimer::timeout, this, [this]() {
-        if (!m_scanning && !m_cleaning && !m_runningCommand)
+        if (!m_scanning && !m_cleaning && !runningCommand())
             startScan();
     });
 
     m_settingsFile = m_homeDir + "/.config/manager/settings.json";
-    if (homeOverride.isEmpty())
-        refreshWallpaperPresets();
     loadSettings();
     if (homeOverride.isEmpty()) {
         m_periodicMonitoring = true;
@@ -135,31 +212,6 @@ void Backend::setUiLanguage(const QString &language) {
     emit uiLanguageChanged(language);
 }
 
-QString Backend::wallpaperUrl() const {
-    if (m_wallpaperPath.isEmpty() || !QFileInfo::exists(m_wallpaperPath))
-        return {};
-    return QUrl::fromLocalFile(m_wallpaperPath).toString();
-}
-
-void Backend::setWallpaperPath(const QString &path) {
-    const QString cleaned = path.trimmed();
-    if (cleaned == m_wallpaperPath)
-        return;
-    m_wallpaperPath = cleaned;
-    saveSettings();
-    emit wallpaperChanged();
-}
-
-void Backend::pickWallpaper(const QString &fileUrlOrPath) {
-    QString local = fileUrlOrPath.trimmed();
-    if (local.startsWith("file://"))
-        local = QUrl(local).toLocalFile();
-    if (local.isEmpty() || !QFileInfo::exists(local))
-        return;
-    setWallpaperPath(local);
-    setStatus(tr("Wallpaper updated"));
-}
-
 void Backend::setGlassOpacity(double value) {
     const double clamped = qBound(0.28, value, 0.85);
     if (qFuzzyCompare(clamped, m_glassOpacity))
@@ -169,11 +221,11 @@ void Backend::setGlassOpacity(double value) {
     emit settingsChanged();
 }
 
-void Backend::setBgDim(double value) {
-    const double clamped = qBound(0.10, value, 0.78);
-    if (qFuzzyCompare(clamped, m_bgDim))
+void Backend::setGrainStrength(double value) {
+    const double clamped = qBound(0.0, value, 1.0);
+    if (qFuzzyCompare(clamped, m_grainStrength))
         return;
-    m_bgDim = clamped;
+    m_grainStrength = clamped;
     saveSettings();
     emit settingsChanged();
 }
@@ -213,79 +265,21 @@ void Backend::applyTimers() {
     }
 }
 
-void Backend::refreshWallpaperPresets() {
-    QVariantList list;
-    QSet<QString> seen;
-    auto addPreset = [&](const QString &name, const QString &path, bool system = false) {
-        QFileInfo info(path);
-        const QString canon = info.canonicalFilePath();
-        if (canon.isEmpty() || !info.isFile() || seen.contains(canon))
-            return;
-        seen.insert(canon);
-        QVariantMap item;
-        item["name"] = name;
-        item["system"] = system;
-        item["path"] = canon;
-        item["url"] = QUrl::fromLocalFile(canon).toString();
-        list.append(item);
-    };
-
-    // 1. Active Omarchy theme wallpaper (~/.local/state/omarchy/current/background)
-    const QString activeBg = m_homeDir + "/.local/state/omarchy/current/background";
-    addPreset(tr("System Wallpaper"), activeBg, true);
-
-    // 2. All wallpapers from the currently active Omarchy theme
-    QDir currentThemeBg(m_homeDir + "/.local/state/omarchy/current/theme/backgrounds");
-    for (const QFileInfo &fi : currentThemeBg.entryInfoList({"*.jpg", "*.jpeg", "*.png", "*.webp"}, QDir::Files, QDir::Name)) {
-        addPreset(fi.completeBaseName(), fi.absoluteFilePath());
-        if (list.size() >= 12)
-            break;
-    }
-
-    // 3. Additional wallpapers from other installed Omarchy themes if room remains
-    if (list.size() < 12) {
-        QDir themesDir(m_homeDir + "/.config/omarchy/themes");
-        for (const QString &themeName : themesDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-            QDir bgDir(themesDir.filePath(themeName + "/backgrounds"));
-            for (const QFileInfo &fi : bgDir.entryInfoList({"*.jpg", "*.jpeg", "*.png", "*.webp"}, QDir::Files, QDir::Name)) {
-                addPreset(fi.completeBaseName(), fi.absoluteFilePath());
-                if (list.size() >= 12)
-                    break;
-            }
-            if (list.size() >= 12)
-                break;
-        }
-    }
-
-    if (m_wallpaperPresets != list) {
-        m_wallpaperPresets = list;
-        emit wallpaperPresetsChanged();
-    }
-    if (m_wallpaperPath.isEmpty() && !m_wallpaperPresets.isEmpty()) {
-        m_wallpaperPath = m_wallpaperPresets.first().toMap().value("path").toString();
-        emit wallpaperChanged();
-    }
-}
-
 void Backend::loadSettings() {
     if (m_settingsFile.isEmpty())
         return;
     QFile f(m_settingsFile);
     if (!f.open(QIODevice::ReadOnly))
         return;
-    const QJsonObject obj = QJsonDocument::fromJson(f.readAll()).object();
+    m_savedSettings = QJsonDocument::fromJson(f.readAll()).object();
+    const auto &obj = m_savedSettings;
     const QString language = obj.value("uiLanguage").toString();
     if (language == "zh-CN" || language == "en")
         m_uiLanguage = language;
-    const QString savedWp = obj.value("wallpaperPath").toString();
-    if (!savedWp.isEmpty() && QFileInfo::exists(savedWp) && savedWp != m_wallpaperPath) {
-        m_wallpaperPath = savedWp;
-        emit wallpaperChanged();
-    }
     if (obj.contains("glassOpacity"))
         m_glassOpacity = qBound(0.28, obj.value("glassOpacity").toDouble(0.56), 0.85);
-    if (obj.contains("bgDim"))
-        m_bgDim = qBound(0.10, obj.value("bgDim").toDouble(0.40), 0.78);
+    if (obj.contains("grainStrength"))
+        m_grainStrength = qBound(0.0, obj.value("grainStrength").toDouble(m_grainStrength), 1.0);
     if (obj.contains("autoScanMinutes"))
         m_autoScanMinutes = qBound(0, obj.value("autoScanMinutes").toInt(60), 1440);
     if (obj.contains("refreshIntervalSec"))
@@ -297,11 +291,11 @@ void Backend::saveSettings() const {
     if (m_settingsFile.isEmpty())
         return;
     QDir().mkpath(QFileInfo(m_settingsFile).absolutePath());
-    QJsonObject obj;
+    // Retain unrecognized keys for other versions of Sweep.
+    QJsonObject obj = m_savedSettings;
     obj["uiLanguage"] = m_uiLanguage;
-    obj["wallpaperPath"] = m_wallpaperPath;
     obj["glassOpacity"] = m_glassOpacity;
-    obj["bgDim"] = m_bgDim;
+    obj["grainStrength"] = m_grainStrength;
     obj["autoScanMinutes"] = m_autoScanMinutes;
     obj["refreshIntervalSec"] = m_refreshIntervalSec;
     QSaveFile f(m_settingsFile);
@@ -394,17 +388,13 @@ void Backend::sampleCpuAndNet() {
 }
 
 void Backend::checkSystemUpdates() {
-    runShellAsync("(command -v checkupdates >/dev/null && checkupdates 2>/dev/null || pacman -Qu 2>/dev/null) | wc -l",
-                  [this](int code, const QString &out) {
-                      if (code == 0) {
-                          bool ok = false;
-                          const int count = out.trimmed().toInt(&ok);
-                          if (ok) {
-                              m_pendingUpdates = count;
-                              emit updatesChanged();
-                          }
-                      }
-                  });
+    if (!runningCommand())
+        m_updates.refresh();
+}
+
+void Backend::upgradeSoftware(const QString &id) {
+    if (!runningCommand() && !m_cleaning && !m_scanning && !m_reviewingCleanup)
+        m_updates.upgrade(id);
 }
 
 void Backend::setStatus(const QString &text, bool isError) {
@@ -528,12 +518,22 @@ qint64 Backend::parseJournalUsageBytes(const QString &output) {
 }
 
 bool Backend::isSafeUserCachePath(const QString &path, const QString &homeDir) {
-    const QString cleanHome = QDir::cleanPath(QFileInfo(homeDir).absoluteFilePath());
-    const QString cleanCache = cleanHome + "/.cache/";
-    const QString cleanTarget = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
-    if (!cleanTarget.startsWith(cleanCache))
+    const QString home = QFileInfo(homeDir).canonicalFilePath();
+    if (home.isEmpty())
         return false;
-    return cleanTarget.size() > cleanCache.size();
+    const QString root = home + "/.cache/";
+    const QString target = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    if (!target.startsWith(root))
+        return false;
+    // A redirected .cache, category or intermediate directory must never
+    // turn a cache cleanup into a recursive delete somewhere else.
+    QString current = home;
+    for (const auto &part : target.mid(home.size() + 1).split('/')) {
+        current += "/" + part;
+        if (QFileInfo(current).isSymLink())
+            return false;
+    }
+    return true;
 }
 
 int Backend::computeHealthScore(double memUsedPct, double diskUsedPct, qint64 reclaimableBytes, int failedCount) {
@@ -559,8 +559,10 @@ void Backend::recomputeTotals() {
     for (const QVariant &v : m_cleanupItems) {
         const QVariantMap item = v.toMap();
         const qint64 sz = item.value("sizeBytes").toLongLong();
+        if (item.value("systemOnly").toBool())
+            continue;
         total += sz;
-        if (item.value("selected").toBool() && !item.value("systemOnly").toBool())
+        if (item.value("selected").toBool())
             selected += sz;
     }
     m_totalReclaimableBytes = total;
@@ -591,7 +593,7 @@ void Backend::runShellAsync(const QString &script, std::function<void(int, const
 }
 
 void Backend::startScan() {
-    if (m_scanning || m_cleaning)
+    if (m_scanning || m_cleaning || runningCommand() || m_reviewingCleanup)
         return;
     m_scanning = true;
     emit stateChanged();
@@ -608,14 +610,19 @@ void Backend::startScan() {
         for (const CleanupSpec &spec : specs) {
             qint64 bytes = 0;
             QStringList resolvedPaths;
-
-            if (!spec.systemOnly) {
+            QVariantMap signatures;
+            const bool system = spec.impact == "system";
+            if (!system) {
                 for (const QString &rel : spec.relPaths) {
                     const QString full = home + "/" + rel;
-                    if (QFileInfo::exists(full)) {
-                        resolvedPaths.append(full);
-                        bytes += dirSizeBytes(full);
-                    }
+                    if (!QFileInfo(full).isDir() || !isSafeUserCachePath(full, home))
+                        continue;
+                    const auto listing = listCache(full, spec.id == "thumbnails");
+                    if (listing.bytes == 0)
+                        continue;
+                    resolvedPaths.append(full);
+                    signatures.insert(full, listing.signature);
+                    bytes += listing.bytes;
                 }
             } else if (spec.id == "pacman") {
                 bytes = dirSizeBytes("/var/cache/pacman/pkg");
@@ -630,14 +637,14 @@ void Backend::startScan() {
             if (bytes > 0) {
                 found.append(QVariantMap{
                     {"id", spec.id},
-                    {"name", spec.name},
-                    {"description", spec.description},
+                    {"impact", spec.impact},
+                    {"signatures", signatures},
                     {"paths", resolvedPaths},
+                    {"displayPaths", displayPaths(resolvedPaths, home)},
                     {"sizeBytes", bytes},
                     {"sizeText", formatBytes(bytes)},
-                    {"selected", spec.defaultSelected && !spec.systemOnly},
-                    {"systemOnly", spec.systemOnly},
-                    {"commandHint", spec.commandHint}
+                    {"selected", spec.impact == "low"},
+                    {"systemOnly", system}
                 });
             }
         }
@@ -653,10 +660,6 @@ void Backend::startScan() {
             }
         }
 
-        std::sort(found.begin(), found.end(), [](const QVariant &a, const QVariant &b) {
-            return a.toMap().value("sizeBytes").toLongLong() > b.toMap().value("sizeBytes").toLongLong();
-        });
-
         QMetaObject::invokeMethod(this, [this, found, orphans]() {
             m_cleanupItems = found;
             m_orphanCount = orphans;
@@ -670,6 +673,8 @@ void Backend::startScan() {
 }
 
 void Backend::toggleCleanupItem(const QString &id, bool selected) {
+    if (m_scanning || m_cleaning || runningCommand() || m_reviewingCleanup)
+        return;
     for (int i = 0; i < m_cleanupItems.size(); ++i) {
         QVariantMap item = m_cleanupItems.at(i).toMap();
         if (item.value("id").toString() == id) {
@@ -683,71 +688,103 @@ void Backend::toggleCleanupItem(const QString &id, bool selected) {
     recomputeTotals();
 }
 
-void Backend::selectAllUserCleanup(bool selected) {
-    for (int i = 0; i < m_cleanupItems.size(); ++i) {
-        QVariantMap item = m_cleanupItems.at(i).toMap();
-        if (!item.value("systemOnly").toBool()) {
-            item["selected"] = selected;
-            m_cleanupItems[i] = item;
-        }
+void Backend::selectLowImpactOnly(bool selected) {
+    if (m_scanning || m_cleaning || runningCommand() || m_reviewingCleanup)
+        return;
+    for (auto &value : m_cleanupItems) {
+        QVariantMap item = value.toMap();
+        item["selected"] = selected && item.value("impact") == "low" && !item.value("systemOnly").toBool();
+        value = item;
     }
     recomputeTotals();
 }
 
-void Backend::cleanSelected() {
-    if (m_cleaning || m_scanning)
+void Backend::cleanSelected(bool includeSensitive) {
+    if (m_cleaning || m_scanning || runningCommand() || m_reviewingCleanup)
         return;
-
-    QStringList targetPaths;
-    QSet<QString> cleanedIds;
-    qint64 plannedBytes = 0;
-    for (const QVariant &v : m_cleanupItems) {
-        const QVariantMap item = v.toMap();
-        if (!item.value("selected").toBool() || item.value("systemOnly").toBool())
-            continue;
-        cleanedIds.insert(item.value("id").toString());
-        plannedBytes += item.value("sizeBytes").toLongLong();
-        for (const QString &p : item.value("paths").toStringList()) {
-            if (isSafeUserCachePath(p, m_homeDir))
-                targetPaths.append(p);
-        }
-    }
-
-    if (targetPaths.isEmpty()) {
+    if (!m_selectedReclaimableBytes) {
         setStatus(tr("No user cache items selected"), true);
         return;
     }
-
+    for (const auto &value : m_cleanupItems) {
+        const auto item = value.toMap();
+        if (item.value("selected").toBool() && item.value("impact") == "keep" && !includeSensitive) {
+            setStatus(tr("Review the items marked for keeping first."), true);
+            return;
+        }
+    }
     m_cleaning = true;
     emit stateChanged();
     setStatus(tr("Cleaning selected caches..."));
 
     const QString home = m_homeDir;
     auto locker = std::make_shared<QEventLoopLocker>();
-
-    std::thread([this, targetPaths, cleanedIds, plannedBytes, home, locker]() {
-        bool allOk = true;
-        for (const QString &p : targetPaths) {
-            if (!isSafeUserCachePath(p, home))
+    std::thread([this, items = m_cleanupItems, home, locker]() {
+        const auto prefix = QFile::encodeName(home + '/');
+        const int homeFd = ::open(QFile::encodeName(home).constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        QVariantList remaining;
+        qint64 removed = 0;
+        bool skipped = false;
+        for (const QVariant &value : items) {
+            QVariantMap item = value.toMap();
+            if (!item.value("selected").toBool() || item.value("systemOnly").toBool()) {
+                remaining.append(value);
                 continue;
-            if (!clearDirectoryContents(p))
-                allOk = false;
+            }
+            const bool thumbnails = item.value("id") == "thumbnails";
+            const auto signatures = item.value("signatures").toMap();
+            QStringList paths;
+            QVariantMap newSignatures;
+            qint64 bytes = 0;
+            for (const QString &path : item.value("paths").toStringList()) {
+                if (!isSafeUserCachePath(path, home) || !QFileInfo(path).isDir()) {
+                    skipped = true;
+                    continue;
+                }
+                const auto listing = listCache(path, thumbnails, true);
+                if (listing.signature != signatures.value(path).toByteArray()) {
+                    skipped = true;
+                } else {
+                    // Never recursively remove a directory. New files, links
+                    // and non-preview files were not part of the review.
+                    for (const auto &file : listing.files) {
+                        if (removeReviewedFile(homeFd, prefix, file))
+                            removed += file.bytes;
+                        else
+                            skipped = true;
+                    }
+                }
+                if (!isSafeUserCachePath(path, home))
+                    continue;
+                const auto leftovers = listCache(path, thumbnails);
+                if (leftovers.bytes > 0) {
+                    skipped = true;
+                    bytes += leftovers.bytes;
+                    paths.append(path);
+                    newSignatures.insert(path, leftovers.signature);
+                }
+            }
+            if (bytes) {
+                item["selected"] = false;
+                item["paths"] = paths;
+                item["displayPaths"] = displayPaths(paths, home);
+                item["signatures"] = newSignatures;
+                item["sizeBytes"] = bytes;
+                item["sizeText"] = formatBytes(bytes);
+                remaining.append(item);
+            }
         }
 
-        QMetaObject::invokeMethod(this, [this, cleanedIds, plannedBytes, allOk]() {
-            QVariantList remaining;
-            for (const QVariant &v : m_cleanupItems) {
-                const QVariantMap item = v.toMap();
-                if (!cleanedIds.contains(item.value("id").toString()))
-                    remaining.append(item);
-            }
+        if (homeFd >= 0)
+            ::close(homeFd);
+        QMetaObject::invokeMethod(this, [this, remaining, removed, skipped]() {
             m_cleanupItems = remaining;
-            m_lastCleanedBytes += plannedBytes;
+            m_lastCleanedBytes += removed;
             m_cleaning = false;
             recomputeTotals();
             emit stateChanged();
-            setStatus(allOk ? tr("Cleaned %1 safely").arg(formatBytes(plannedBytes))
-                            : tr("Cleaned some items; a few files were in use"), !allOk);
+            setStatus(skipped ? tr("Removed %1. Changed or inaccessible files were skipped.").arg(formatBytes(removed))
+                              : tr("Removed %1 of cache files").arg(formatBytes(removed)), skipped);
         }, Qt::QueuedConnection);
     }).detach();
 }
@@ -1080,7 +1117,7 @@ void runPkexecAsync(QObject *owner, const QStringList &cmdArgs, const QString &p
 } // namespace
 
 void Backend::runMaintenance(const QString &actionId, const QString &label) {
-    if (m_runningCommand || m_cleaning)
+    if (runningCommand() || m_cleaning || m_reviewingCleanup)
         return;
 
     QStringList args;
@@ -1144,7 +1181,7 @@ void Backend::runMaintenance(const QString &actionId, const QString &label) {
 }
 
 void Backend::uninstallPackage(const QString &pkgName) {
-    if (m_runningCommand || m_cleaning)
+    if (runningCommand() || m_cleaning || m_reviewingCleanup)
         return;
     static const QRegularExpression validPkg(QStringLiteral("^[a-zA-Z0-9@._+-]+$"));
     if (!validPkg.match(pkgName).hasMatch())
@@ -1520,14 +1557,15 @@ void Backend::refreshPrivacy() {
 
 void Backend::cleanPrivacyItem(const QString &id) {
     if (id == "recent") {
-        QFile::remove(m_homeDir + "/.local/share/recently-used.xbel");
+        const QString path = m_homeDir + "/.local/share/recently-used.xbel";
+        const bool ok = QFileInfo(path).canonicalFilePath() == path && QFile::remove(path);
         refreshPrivacy();
-        setStatus(tr("Cleared recent files history"));
+        setStatus(ok ? tr("Cleared recent files history") : tr("Could not clear recent files history"), !ok);
     } else if (id == "trash") {
-        clearDirectoryContents(m_homeDir + "/.local/share/Trash/files");
-        clearDirectoryContents(m_homeDir + "/.local/share/Trash/info");
+        const bool ok = clearDirectoryContents(m_homeDir + "/.local/share/Trash/files")
+            && clearDirectoryContents(m_homeDir + "/.local/share/Trash/info");
         refreshPrivacy();
-        setStatus(tr("Emptied Trash"));
+        setStatus(ok ? tr("Emptied Trash") : tr("Could not empty all items in Trash"), !ok);
     }
 }
 

@@ -1,6 +1,8 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file alias="LineIcon.qml">LineIcon.qml</file>
+        <file alias="CacheRow.qml">CacheRow.qml</file>
         <file alias="ThreeScene.qml">ThreeScene.qml</file>
         <file alias="sweep.svg">../share/sweep.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>

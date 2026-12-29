@@ -11,6 +11,7 @@
 #include <QQmlContext>
 #include <QQuickItem>
 #include <QQuickStyle>
+#include <QtQuickTest/quicktest.h>
 #include <QQuickWindow>
 #include <QRawFont>
 #include <QRegularExpression>
@@ -28,6 +29,12 @@ namespace {
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+bool writeTool(const QTemporaryDir &tools, const QString &name, const QByteArray &body) {
+    const auto path = tools.filePath(name);
+    return write(path, "#!/bin/sh\nset -eu\n" + body)
+        && QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 }
 
 int lines(const QString &path) {
@@ -228,21 +235,223 @@ private slots:
 
     void scanAndCleanTempCacheDirectory() {
         QTemporaryDir home;
-        QVERIFY(QDir(home.path()).mkpath(".cache/yay/pkg"));
-        QVERIFY(write(home.path() + "/.cache/yay/pkg/sample.bin", QByteArray(4096, 'x')));
-        QVERIFY(QDir(home.path()).mkpath(".cache/thumbnails"));
-        QVERIFY(write(home.path() + "/.cache/thumbnails/a.png", QByteArray(2048, 'y')));
+        QDir root(home.path());
+        const QString preview = root.filePath(".cache/thumbnails/normal/0123456789abcdef0123456789abcdef.png");
+        QVERIFY(root.mkpath(".cache/thumbnails/normal"));
+        QVERIFY(write(preview, QByteArray(2048, 'y')));
+        QVERIFY(write(root.filePath(".cache/thumbnails/normal/holiday.png"), "original"));
+        for (const auto &folder : {"yay", "uv", "mise", "omarchy", "chromium", "electron"}) {
+            const auto cache = QStringLiteral(".cache/") + folder;
+            QVERIFY(root.mkpath(cache));
+            QVERIFY(write(root.filePath(cache + "/sample.bin"), QByteArray(4096, 'x')));
+        }
 
         Backend backend(home.path());
         backend.startScan();
-        QTRY_VERIFY_WITH_TIMEOUT(backend.hasScanned() && !backend.scanning(), 5000);
-        QVERIFY(backend.totalReclaimableBytes() >= 6144);
-        QVERIFY(backend.selectedReclaimableBytes() >= 6144);
-
+        QTRY_VERIFY_WITH_TIMEOUT(backend.hasScanned() && !backend.scanning(), 10000);
+        QCOMPARE(backend.totalReclaimableBytes(), 6 * 4096 + 2048);
+        QCOMPARE(backend.selectedReclaimableBytes(), 2048);
+        QCOMPARE(backend.cleanupItems().first().toMap().value("id").toString(), "thumbnails");
+        for (const auto &item : backend.cleanupItems()) {
+            const auto map = item.toMap();
+            QCOMPARE(map["selected"].toBool(), map["impact"] == "low");
+            QCOMPARE(map["systemOnly"].toBool(), map["impact"] == "system");
+        }
+        backend.toggleCleanupItem("yay", true);
+        backend.toggleCleanupItem("browsers", true);
+        backend.toggleCleanupItem("journal", true);
+        backend.toggleCleanupItem("pacman", true);
+        QCOMPARE(backend.selectedReclaimableBytes(), 2048 + 8192);
+        backend.selectLowImpactOnly(false);
+        QCOMPARE(backend.selectedReclaimableBytes(), 0);
+        backend.selectLowImpactOnly(true);
+        QCOMPARE(backend.selectedReclaimableBytes(), 2048);
+        backend.setReviewingCleanup(true);
+        backend.startScan();
+        backend.toggleCleanupItem("uv", true);
+        backend.selectLowImpactOnly(false);
         backend.cleanSelected();
-        QTRY_VERIFY_WITH_TIMEOUT(!backend.cleaning() && backend.lastCleanedBytes() >= 6144, 5000);
-        QVERIFY(!QFileInfo::exists(home.path() + "/.cache/yay/pkg/sample.bin"));
-        QVERIFY(!QFileInfo::exists(home.path() + "/.cache/thumbnails/a.png"));
+        QVERIFY(!backend.scanning() && !backend.cleaning());
+        QCOMPARE(backend.selectedReclaimableBytes(), 2048);
+        backend.setReviewingCleanup(false);
+        backend.cleanSelected();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.cleaning(), 5000);
+        QCOMPARE(backend.lastCleanedBytes(), 2048);
+        QVERIFY(!QFileInfo::exists(preview));
+        QVERIFY(QFileInfo::exists(root.filePath(".cache/thumbnails/normal/holiday.png")));
+        QVERIFY(QFileInfo::exists(root.filePath(".cache/yay/sample.bin")));
+        QCOMPARE(backend.totalReclaimableBytes(), 6 * 4096);
+        backend.selectLowImpactOnly(true);
+        QCOMPARE(backend.selectedReclaimableBytes(), 0);
+    }
+
+    void neverWipeChangedCachesOrRedirectedDirectories() {
+        QTemporaryDir home;
+        QDir root(home.path());
+        QVERIFY(root.mkpath("Documents"));
+        QVERIFY(write(root.filePath("Documents/notes"), "notes"));
+        QVERIFY(root.mkpath(".cache/uv"));
+        QVERIFY(root.mkpath(".cache/mise"));
+        QVERIFY(write(root.filePath(".cache/uv/old"), "old"));
+        QVERIFY(write(root.filePath(".cache/mise/data"), "abc"));
+        QVERIFY(QFile::link(root.filePath("Documents"), root.filePath(".cache/yay")));
+        QVERIFY(!Backend::isSafeUserCachePath(root.filePath(".cache/yay/notes"), home.path()));
+        Backend backend(home.path());
+        backend.startScan();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.scanning(), 10000);
+        QCOMPARE(backend.totalReclaimableBytes(), 6);
+        QCOMPARE(backend.selectedReclaimableBytes(), 0);
+        backend.toggleCleanupItem("uv", true);
+        backend.toggleCleanupItem("mise", true);
+        QVERIFY(write(root.filePath(".cache/uv/new"), "changed after scanning"));
+        QVERIFY(root.rename(".cache/mise", ".cache/original"));
+        QVERIFY(QFile::link(root.filePath("Documents"), root.filePath(".cache/mise")));
+        backend.cleanSelected();
+        QVERIFY(!backend.cleaning());
+        QVERIFY(backend.statusIsError());
+        QCOMPARE(backend.selectedReclaimableBytes(), 6);
+        backend.cleanSelected(true);
+        QTRY_VERIFY(!backend.cleaning());
+        QVERIFY(backend.statusIsError());
+        QCOMPARE(backend.lastCleanedBytes(), 0);
+        QCOMPARE(backend.selectedReclaimableBytes(), 0);
+        QVERIFY(QFileInfo::exists(root.filePath("Documents/notes")));
+        QVERIFY(QFileInfo::exists(root.filePath(".cache/uv/new")));
+        QVERIFY(QFileInfo::exists(root.filePath(".cache/uv/old")));
+        QVERIFY(QFileInfo::exists(root.filePath(".cache/original/data")));
+    }
+
+    void privacyCleanupLeavesFilesAndRedirectedTrashAlone() {
+        QTemporaryDir home;
+        const QDir root(home.path());
+        QVERIFY(root.mkpath(".local/share/Trash"));
+        QVERIFY(root.mkpath("Documents"));
+        QVERIFY(write(root.filePath("Documents/notes"), "keep"));
+        QVERIFY(write(root.filePath(".local/share/recently-used.xbel"), "history"));
+        QVERIFY(QFile::link(root.filePath("Documents"), root.filePath(".local/share/Trash/files")));
+        Backend backend(home.path());
+        backend.cleanPrivacyItem("recent");
+        QVERIFY(!QFileInfo::exists(root.filePath(".local/share/recently-used.xbel")));
+        backend.cleanPrivacyItem("trash");
+        QVERIFY(backend.statusIsError());
+        QVERIFY(QFileInfo::exists(root.filePath("Documents/notes")));
+    }
+
+    void upgradeChecksAreNoninteractiveAndFailClosed() {
+        QTemporaryDir tools;
+        QVERIFY(writeTool(tools, "checkupdates", R"(test "$*" = "--nocolor"
+test -d "$CHECKUPDATES_DB"
+test ! -e done || exit 2
+echo 'sample 1.0-1 -> 2.0-2'
+)"));
+        QVERIFY(writeTool(tools, "omarchy", "exit 99\n"));
+        QVERIFY(writeTool(tools, "omarchy-sudo-passwordless", R"(test "$*" = "--active"
+test -f allowed
+)"));
+        QVERIFY(writeTool(tools, "systemd-run", "echo \"$*\" >> calls\ntouch done\n"));
+        SoftwareUpdates updates(tools.path(), tools.path());
+        const auto system = [&updates] { return updates.sources().first().toMap(); };
+        updates.refresh();
+        QTRY_VERIFY(!updates.checking());
+        QCOMPARE(updates.pending(), 1);
+        QVERIFY(!system()["authorized"].toBool());
+        QCOMPARE(system()["items"].toList().first().toMap()["to"].toString(), "2.0-2");
+        updates.upgrade("system");
+        QVERIFY(!updates.upgrading());
+        QVERIFY(write(tools.filePath("allowed"), "yes"));
+        updates.refresh();
+        QTRY_VERIFY(!updates.checking());
+        QVERIFY(system()["authorized"].toBool());
+        QVERIFY(QFile::remove(tools.filePath("allowed")));
+        updates.upgrade("system");
+        QTRY_VERIFY(!updates.upgrading());
+        QCOMPARE(system()["state"].toString(), "denied");
+        QVERIFY(!QFileInfo::exists(tools.filePath("calls")));
+
+        QVERIFY(write(tools.filePath("allowed"), "yes"));
+        updates.refresh();
+        QTRY_VERIFY(!updates.checking());
+        updates.upgrade("system");
+        updates.upgrade("system");
+        QTRY_VERIFY(!updates.upgrading() && !updates.checking());
+        QCOMPARE(lines(tools.filePath("calls")), 1);
+        QFile log(tools.filePath("calls"));
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        const auto command = log.readAll();
+        QVERIFY(command.contains("--no-ask-password"));
+        QVERIFY(command.contains("--setenv=OMARCHY_UPDATE_UNATTENDED=1"));
+        QVERIFY(command.endsWith("/omarchy update -y\n"));
+        QCOMPARE(updates.pending(), 0);
+        QCOMPARE(system()["state"].toString(), "current");
+        QVERIFY(system()["installed"].toBool());
+
+        // A program returning success without installing anything must
+        // not produce a green success message after verification.
+        QVERIFY(writeTool(tools, "checkupdates", "echo 'same 1 -> 2'\n"));
+        updates.refresh();
+        QTRY_VERIFY(!updates.checking());
+        updates.upgrade("system");
+        QTRY_VERIFY(!updates.upgrading() && !updates.checking());
+        QCOMPARE(system()["state"].toString(), "remaining");
+        QCOMPARE(updates.pending(), 1);
+        QVERIFY(updates.failed());
+
+        QVERIFY(writeTool(tools, "checkupdates", "exit 1\n"));
+        updates.refresh();
+        QTRY_VERIFY(!updates.checking());
+        QVERIFY(updates.failed());
+        QCOMPARE(system()["state"].toString(), "error");
+        QVERIFY(writeTool(tools, "checkupdates", "echo broken\n"));
+        updates.refresh();
+        QTRY_VERIFY(!updates.checking());
+        QVERIFY(updates.failed());
+        QVERIFY(QFile::remove(tools.filePath("checkupdates")));
+        updates.refresh();
+        QTRY_VERIFY(!updates.checking());
+        QVERIFY(updates.failed());
+    }
+
+    void userUpgradesStayInScope() {
+        QTemporaryDir tools;
+        QVERIFY(writeTool(tools, "checkupdates", "exit 2\n"));
+        QVERIFY(writeTool(tools, "mise", R"(if [ "$1" = outdated ]; then
+  test "$*" = "outdated --global --json"
+  if [ -e installed ]; then echo '{}'; else
+    echo '{"node":{"current":"20.1","latest":"20.3"},"go":{"current":null,"latest":"1"}}'
+  fi
+else
+  test "$*" = "upgrade --global --yes --no-prune -- node"
+  echo node >> calls
+  touch installed
+fi
+)"));
+        QVERIFY(writeTool(tools, "flatpak", R"(if [ "$1" = remote-ls ]; then
+  test "$*" = "remote-ls --user --updates --columns=ref,version"
+  printf 'org.example.App/x86_64/stable\t2.0\n'
+else
+  test "$*" = "update --user --noninteractive -y -- org.example.App/x86_64/stable"
+  echo flatpak >> calls
+  exit 1
+fi
+)"));
+        SoftwareUpdates updates(tools.path(), tools.path());
+        updates.refresh();
+        QTRY_VERIFY(!updates.checking());
+        QCOMPARE(updates.pending(), 2);
+        updates.upgrade("invalid");
+        QVERIFY(!updates.upgrading());
+        updates.upgrade("mise");
+        updates.upgrade("flatpak");
+        updates.refresh();
+        QTRY_VERIFY(!updates.upgrading() && !updates.checking());
+        QCOMPARE(updates.pending(), 1);
+        QCOMPARE(lines(tools.filePath("calls")), 1);
+        QVERIFY(!updates.failed());
+        updates.upgrade("flatpak");
+        QTRY_VERIFY(!updates.upgrading());
+        QVERIFY(updates.failed());
+        QCOMPARE(lines(tools.filePath("calls")), 2);
+        QCOMPARE(updates.sources().last().toMap()["state"].toString(), "failed");
     }
 
     void healthScoreReflectsPressure() {
@@ -419,31 +628,29 @@ private slots:
         QVERIFY(Backend(home.path()).uiLanguage().isEmpty());
     }
 
-    void wallpaperPreviewsSurviveUnrelatedSettings() {
+    void graphiteSettingsSurviveAnUpgrade() {
         QTemporaryDir home;
-        const auto folder = home.filePath(".local/state/omarchy/current/theme/backgrounds");
-        QVERIFY(QDir().mkpath(folder));
-        QImage preview(240, 135, QImage::Format_RGB32);
-        preview.fill(Qt::blue);
-        QVERIFY(preview.save(folder + "/first.png"));
+        QVERIFY(QDir(home.path()).mkpath(".config/manager"));
+        const QString path = home.filePath(".config/manager/settings.json");
+        QVERIFY(write(path, R"({"wallpaperPath":"/old/picture.jpg","bgDim":0.78,"glassOpacity":0.84,"autoScanMinutes":0})"));
         Backend backend(home.path());
-        QSignalSpy presets(&backend, &Backend::wallpaperPresetsChanged);
-        QSignalSpy wallpaper(&backend, &Backend::wallpaperChanged);
-        backend.refreshWallpaperPresets();
-        QCOMPARE(backend.wallpaperPresets().size(), 1);
-        backend.setGlassOpacity(.77);
-        backend.setBgDim(.41);
+        QCOMPARE(backend.glassOpacity(), .84);
+        QCOMPARE(backend.grainStrength(), .50);
+        QCOMPARE(backend.autoScanMinutes(), 0);
+        QSignalSpy settings(&backend, &Backend::settingsChanged);
+        backend.setGrainStrength(-1);
+        backend.setGrainStrength(0);
+        QCOMPARE(settings.count(), 1);
+        QCOMPARE(Backend(home.path()).grainStrength(), 0.0);
+        backend.setGrainStrength(2);
+        QCOMPARE(backend.grainStrength(), 1.0);
+        backend.setGrainStrength(.37);
         backend.setUiLanguage("en");
-        backend.refreshWallpaperPresets();
-        QCOMPARE(presets.count(), 1);
-        QCOMPARE(wallpaper.count(), 1);
-        QVERIFY(preview.save(folder + "/second.png"));
-        backend.refreshWallpaperPresets();
-        QCOMPARE(presets.count(), 2);
-        QCOMPARE(wallpaper.count(), 1);
-        backend.pickWallpaper(folder + "/second.png");
-        QCOMPARE(presets.count(), 2);
-        QCOMPARE(wallpaper.count(), 2);
+        Backend restored(home.path());
+        QCOMPARE(restored.glassOpacity(), .84);
+        QCOMPARE(restored.grainStrength(), .37);
+        QCOMPARE(restored.uiLanguage(), QString("en"));
+        QCOMPARE(readCatalog(path).value("wallpaperPath").toString(), QString("/old/picture.jpg"));
     }
 
     void translatorPicksPluralForms() {
@@ -536,7 +743,7 @@ private slots:
         QVERIFY(QFile(":/scene.bin").size() > 0);
         QVERIFY(QFile(":/frost.frag.qsb").size() > 0);
         QVERIFY(QFile(":/modal.frag.qsb").size() > 0);
-        QVERIFY(QFile(":/thumbnail.frag.qsb").size() > 0);
+        QVERIFY(!QImage(":/grain.pgm").isNull());
         QQmlEngine engine;
         QQmlComponent component(&engine, QUrl("qrc:/ThreeScene.qml"));
         QVERIFY2(component.isReady(), qPrintable(component.errorString()));
@@ -617,6 +824,28 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
+        // Sample a horizontal line clear of controls. A vertical gradient
+        // alone must be flat here, even when the device scale changes.
+        auto grainRange = [window](QPointF start) {
+            const auto frame = window->grabWindow();
+            // Software grabs can omit the image's scale metadata.
+            const auto origin = (start * (qreal(frame.width()) / window->width())).toPoint();
+            if (!frame.valid(origin) || !frame.valid(origin + QPoint(55, 0)))
+                return -1;
+            int low = 255, high = 0;
+            for (int i = 0; i < 56; ++i) {
+                const auto gray = qGray(frame.pixel(origin + QPoint(i, 0)));
+                low = qMin(low, gray);
+                high = qMax(high, gray);
+            }
+            return high - low;
+        };
+        const QPointF topMargin(48, 7);
+        QTRY_VERIFY(grainRange(topMargin) > 8);
+        backend.setGrainStrength(0);
+        QTRY_COMPARE(grainRange(topMargin), 0);
+        backend.setGrainStrength(.50);
+
         auto *score = item(window->contentItem(), "sidebarScore");
         QVERIFY(score);
         auto *button = item(window->contentItem(), "scanButton");
@@ -628,6 +857,9 @@ private slots:
         auto *cleanup = item(window->contentItem(), "nav-cleanup");
         QVERIFY(sidebar && cleanup && sidebar->isVisible());
         auto click = [window](QQuickItem *target) {
+            // Resizing or rebuilding a list can move a button after it
+            // becomes visible. Sample its center after the layout settles.
+            QVERIFY(QQuickTest::qWaitForPolish(window));
             QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                               target->mapToScene(target->boundingRect().center()).toPoint());
         };
@@ -652,16 +884,24 @@ private slots:
 
         auto *settings = window->findChild<QObject *>("settings");
         QVERIFY(settings);
-        const auto backgrounds = dir.filePath(".local/state/omarchy/current/theme/backgrounds");
-        QVERIFY(QDir().mkpath(backgrounds));
-        QImage tile(240, 135, QImage::Format_RGB32);
-        tile.fill(Qt::blue);
-        for (int i = 0; i < 12; ++i)
-            QVERIFY(tile.save(backgrounds + QString("/background-%1.png").arg(i)));
         window->resize(420, 520);
         QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
         QTRY_VERIFY(settings->property("opened").toBool());
-        QCOMPARE(backend.wallpaperPresets().size(), 12);
+        auto *grainSlider = item(window->contentItem(), "grainSlider");
+        auto *glassSlider = item(window->contentItem(), "glassSlider");
+        auto *preview = item(window->contentItem(), "grainPreview");
+        QVERIFY(grainSlider && glassSlider && preview);
+        auto previewRange = [&] { return grainRange(preview->mapToScene(QPointF(22, 10))); };
+        QTRY_VERIFY(previewRange() > 8);
+        backend.setGrainStrength(0);
+        QTRY_COMPARE(previewRange(), 0);
+        backend.setGrainStrength(.50);
+        grainSlider->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(backend.grainStrength(), .51);
+        glassSlider->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(window, Qt::Key_Left);
+        QTRY_COMPARE(backend.glassOpacity(), .55);
         auto *backdrop = item(window->contentItem(), "settingsBackdrop");
         QVERIFY(backdrop && backdrop->isVisible());
         QCOMPARE(backdrop->size(), QSizeF(window->size()));
@@ -697,14 +937,13 @@ private slots:
         QTest::keyClick(window, Qt::Key_Left);
         QTRY_VERIFY(backend.uiLanguage().isEmpty());
         QTRY_COMPARE(label->property("text").toString(), QString("Language"));
-        // In the smallest supported window, all controls below the previews
-        // must still be reachable without scrolling the page underneath.
+        // The appearance controls and timers must remain reachable at minimum size.
         auto *settingsScroll = settings->property("contentItem").value<QQuickItem *>();
         QVERIFY(settingsScroll);
         auto *settingsFlick = settingsScroll->property("contentItem").value<QQuickItem *>();
         QVERIFY(settingsFlick);
-        QTRY_VERIFY(settingsFlick->property("contentHeight").toReal() > settingsFlick->height());
-        settingsFlick->setProperty("contentY", settingsFlick->property("contentHeight").toReal() - settingsFlick->height());
+        QTRY_VERIFY(settingsFlick->height() > 0);
+        settingsFlick->setProperty("contentY", qMax(0., settingsFlick->property("contentHeight").toReal() - settingsFlick->height()));
         QTRY_VERIFY(settingsFlick->property("atYEnd").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!settings->property("visible").toBool());
@@ -765,6 +1004,81 @@ private slots:
         QVERIFY(duplicates);
         QTRY_COMPARE(duplicates->property("count").toInt(), 3);
         QVERIFY(!window->grabWindow().isNull());
+
+        // Exercise the actual confirmation flow, including the extra opt-in
+        // for build trees, and ensure that returning never deletes anything.
+        window->resize(1180, 780);
+        QVERIFY(QMetaObject::invokeMethod(window, "navigateTo", Q_ARG(QVariant, QVariant("cleanup"))));
+        QVERIFY(QDir(dir.path()).mkpath(".cache/thumbnails/large"));
+        QVERIFY(QDir(dir.path()).mkpath(".cache/yay"));
+        const auto thumb = dir.filePath(".cache/thumbnails/large/0123456789abcdef0123456789abcdef.png");
+        const auto buildFile = dir.filePath(".cache/yay/PKGBUILD");
+        QVERIFY(write(thumb, "preview"));
+        QVERIFY(write(buildFile, "custom edit"));
+        backend.startScan();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.hasScanned() && !backend.scanning(), 10000);
+        auto *review = window->findChild<QObject *>("cleanupReview");
+        auto *reviewButton = item(window->contentItem(), "cacheReview");
+        auto *recommended = item(window->contentItem(), "cacheRecommend");
+        auto *yay = item(window->contentItem(), "cache-yay");
+        QVERIFY(review && reviewButton && recommended && yay);
+        QTRY_VERIFY(yay->width() > 0 && reviewButton->isVisible());
+        // Tinted advice, neutral lists and the sticky footer must respect
+        // both ends of the slider, even after the scan rebuilt the rows.
+        for (double opacity : {.28, .84}) {
+            backend.setGlassOpacity(opacity);
+            for (auto name : {"cleanupAdvice", "cacheResults", "cleanupBar"}) {
+                auto *card = item(window->contentItem(), name);
+                QVERIFY(card && card->isVisible());
+                QVERIFY(qAbs(card->property("glassFill").value<QColor>().alphaF() - opacity) < .001);
+            }
+        }
+        click(yay);
+        QTRY_COMPARE(backend.selectedReclaimableBytes(), 18);
+        click(reviewButton);
+        QTRY_VERIFY(review->property("opened").toBool());
+        auto *confirm = item(window->contentItem(), "confirmCleanup");
+        auto *consent = item(window->contentItem(), "riskConsent");
+        QVERIFY(confirm && consent && consent->isVisible());
+        QVERIFY(!confirm->isEnabled());
+        click(consent);
+        QTRY_VERIFY(confirm->isEnabled());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!review->property("visible").toBool());
+        QVERIFY(QFileInfo::exists(thumb) && QFileInfo::exists(buildFile));
+
+        // Consent does not persist, even with the same selection.
+        click(reviewButton);
+        QTRY_VERIFY(review->property("opened").toBool());
+        QVERIFY(!confirm->isEnabled());
+        window->resize(420, 520);
+        QTRY_VERIFY(window->property("compactMode").toBool());
+        QTRY_VERIFY(confirm->mapToScene(confirm->boundingRect().bottomRight()).y() < window->height());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!review->property("visible").toBool());
+        click(recommended);
+        QTRY_COMPARE(backend.selectedReclaimableBytes(), 7);
+        click(reviewButton);
+        QTRY_VERIFY(review->property("opened").toBool());
+        QVERIFY(!consent->isVisible());
+        QVERIFY(confirm->isEnabled());
+        click(confirm);
+        QTRY_VERIFY(!backend.cleaning() && !QFileInfo::exists(thumb));
+        QVERIFY(QFileInfo::exists(buildFile));
+        QCOMPARE(backend.selectedReclaimableBytes(), 0);
+        QVERIFY(!reviewButton->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(window, "navigateTo", Q_ARG(QVariant, QVariant("updates"))));
+        auto *checkUpdates = item(window->contentItem(), "checkUpdates");
+        auto *systemUpdate = item(window->contentItem(), "upgrade-system");
+        QVERIFY(checkUpdates && systemUpdate);
+        QTRY_VERIFY(checkUpdates->isVisible());
+        QVERIFY(!systemUpdate->isVisible());
+        backend.setGlassOpacity(.35);
+        for (auto name : {"updateCard-system", "updateResults"}) {
+            auto *card = item(window->contentItem(), name);
+            QVERIFY(card);
+            QVERIFY(qAbs(card->property("glassFill").value<QColor>().alphaF() - .35) < .001);
+        }
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

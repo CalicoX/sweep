@@ -1,5 +1,8 @@
 #pragma once
 
+#include "updates.h"
+
+#include <QJsonObject>
 #include <QObject>
 #include <QStringList>
 #include <QSet>
@@ -53,17 +56,14 @@ class Backend : public QObject {
     Q_PROPERTY(QString netUpText READ netUpText NOTIFY healthChanged)
     Q_PROPERTY(QVariantList diskPartitions READ diskPartitions NOTIFY partitionsChanged)
     Q_PROPERTY(QVariantList listeningPorts READ listeningPorts NOTIFY portsChanged)
-    Q_PROPERTY(int pendingUpdates READ pendingUpdates NOTIFY updatesChanged)
+    Q_PROPERTY(SoftwareUpdates *updates READ updates CONSTANT)
     Q_PROPERTY(QVariantList topProcesses READ topProcesses NOTIFY processesChanged)
     Q_PROPERTY(QStringList failedUnits READ failedUnits NOTIFY healthChanged)
 
     // Settings
     Q_PROPERTY(QString uiLanguage READ uiLanguage WRITE setUiLanguage NOTIFY uiLanguageChanged)
-    Q_PROPERTY(QString wallpaperPath READ wallpaperPath WRITE setWallpaperPath NOTIFY wallpaperChanged)
-    Q_PROPERTY(QString wallpaperUrl READ wallpaperUrl NOTIFY wallpaperChanged)
-    Q_PROPERTY(QVariantList wallpaperPresets READ wallpaperPresets NOTIFY wallpaperPresetsChanged)
     Q_PROPERTY(double glassOpacity READ glassOpacity WRITE setGlassOpacity NOTIFY settingsChanged)
-    Q_PROPERTY(double bgDim READ bgDim WRITE setBgDim NOTIFY settingsChanged)
+    Q_PROPERTY(double grainStrength READ grainStrength WRITE setGrainStrength NOTIFY settingsChanged)
     Q_PROPERTY(int autoScanMinutes READ autoScanMinutes WRITE setAutoScanMinutes NOTIFY settingsChanged)
     Q_PROPERTY(int refreshIntervalSec READ refreshIntervalSec WRITE setRefreshIntervalSec NOTIFY settingsChanged)
 
@@ -82,7 +82,7 @@ public:
 
     bool scanning() const { return m_scanning; }
     bool cleaning() const { return m_cleaning; }
-    bool runningCommand() const { return m_runningCommand; }
+    bool runningCommand() const { return m_runningCommand || m_updates.upgrading(); }
     bool hasScanned() const { return m_hasScanned; }
     QString statusText() const { return m_statusText; }
     bool statusIsError() const { return m_statusIsError; }
@@ -118,20 +118,16 @@ public:
     QString netUpText() const { return m_netUpText; }
     QVariantList diskPartitions() const { return m_diskPartitions; }
     QVariantList listeningPorts() const { return m_listeningPorts; }
-    int pendingUpdates() const { return m_pendingUpdates; }
+    SoftwareUpdates *updates() { return &m_updates; }
     QVariantList topProcesses() const { return m_topProcesses; }
     QStringList failedUnits() const { return m_failedUnits; }
 
     QString uiLanguage() const { return m_uiLanguage; }
     void setUiLanguage(const QString &language);
-    QString wallpaperPath() const { return m_wallpaperPath; }
-    void setWallpaperPath(const QString &path);
-    QString wallpaperUrl() const;
-    QVariantList wallpaperPresets() const { return m_wallpaperPresets; }
     double glassOpacity() const { return m_glassOpacity; }
     void setGlassOpacity(double value);
-    double bgDim() const { return m_bgDim; }
-    void setBgDim(double value);
+    double grainStrength() const { return m_grainStrength; }
+    void setGrainStrength(double value);
     int autoScanMinutes() const { return m_autoScanMinutes; }
     void setAutoScanMinutes(int minutes);
     int refreshIntervalSec() const { return m_refreshIntervalSec; }
@@ -148,8 +144,9 @@ public:
 
     Q_INVOKABLE void startScan();
     Q_INVOKABLE void toggleCleanupItem(const QString &id, bool selected);
-    Q_INVOKABLE void selectAllUserCleanup(bool selected);
-    Q_INVOKABLE void cleanSelected();
+    Q_INVOKABLE void selectLowImpactOnly(bool selected);
+    Q_INVOKABLE void setReviewingCleanup(bool reviewing) { m_reviewingCleanup = reviewing; }
+    Q_INVOKABLE void cleanSelected(bool includeSensitive = false);
     Q_INVOKABLE void scanLargeFiles();
     Q_INVOKABLE void revealFile(const QString &path);
     Q_INVOKABLE void trashFile(const QString &path);
@@ -159,9 +156,8 @@ public:
     Q_INVOKABLE void copyCommand(const QString &command);
     Q_INVOKABLE void runMaintenance(const QString &actionId, const QString &label);
     Q_INVOKABLE void uninstallPackage(const QString &pkgName);
-    Q_INVOKABLE void pickWallpaper(const QString &fileUrlOrPath);
-    Q_INVOKABLE void refreshWallpaperPresets();
     Q_INVOKABLE void checkSystemUpdates();
+    Q_INVOKABLE void upgradeSoftware(const QString &id);
     Q_INVOKABLE void clearStatus();
     Q_INVOKABLE QString formatSize(qint64 bytes) const { return formatBytes(bytes); }
 
@@ -205,14 +201,11 @@ signals:
     void processesChanged();
     void partitionsChanged();
     void bootChanged();
-    void updatesChanged();
     void startupChanged();
     void duplicatesChanged();
     void appsChanged();
     void privacyChanged();
     void uiLanguageChanged(const QString &language);
-    void wallpaperChanged();
-    void wallpaperPresetsChanged();
     void settingsChanged();
 
 private:
@@ -228,6 +221,7 @@ private:
     QString m_homeDir;
     bool m_scanning = false;
     bool m_cleaning = false;
+    bool m_reviewingCleanup = false;
     bool m_runningCommand = false;
     bool m_hasScanned = false;
     bool m_scanningFiles = false;
@@ -264,7 +258,7 @@ private:
     QString m_netUpText = "0 B/s";
     QVariantList m_diskPartitions;
     QVariantList m_listeningPorts;
-    int m_pendingUpdates = -1;
+    SoftwareUpdates m_updates;
     QVariantList m_topProcesses;
     QStringList m_failedUnits;
     int m_healthScore = 100;
@@ -277,11 +271,10 @@ private:
 
     // Settings
     QString m_settingsFile;
+    QJsonObject m_savedSettings;
     QString m_uiLanguage;
-    QString m_wallpaperPath;
-    QVariantList m_wallpaperPresets;
     double m_glassOpacity = 0.56;
-    double m_bgDim = 0.40;
+    double m_grainStrength = 0.50;
     int m_autoScanMinutes = 60;
     int m_refreshIntervalSec = 5;
     QString m_monitorPage = "overview";

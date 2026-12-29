@@ -9,7 +9,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test OpenGL ShaderTools)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test QuickTest OpenGL ShaderTools)
 find_program(NODE_EXECUTABLE NAMES node nodejs REQUIRED)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
@@ -37,8 +37,17 @@ target_sources(sweep_core PRIVATE "${mesh_header}")
 target_include_directories(sweep_core PRIVATE "${mesh_dir}")
 qt_add_resources(sweep_core meshes PREFIX "/" BASE "${mesh_dir}" FILES "${mesh_bin}" OPTIONS --no-compress)
 
+set(grain_tile "${mesh_dir}/grain.pgm")
+add_custom_command(
+  OUTPUT "${grain_tile}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${mesh_dir}"
+  COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/src/grain.cjs" "${grain_tile}"
+  DEPENDS src/grain.cjs
+  VERBATIM)
+qt_add_resources(sweep_core grain PREFIX "/" BASE "${mesh_dir}" FILES "${grain_tile}")
+
 qt_add_shaders(sweep_core frost PREFIX "/" BASE "src"
-  FILES src/frost.frag src/modal.frag src/thumbnail.frag)
+  FILES src/frost.frag src/modal.frag)
 
 add_executable(sweep src/main.cpp src/resources.qrc)
 target_link_libraries(sweep PRIVATE sweep_core)
@@ -46,7 +55,7 @@ target_link_libraries(sweep PRIVATE sweep_core)
 # The tests load the real Main.qml, so they carry the resources too.
 enable_testing()
 add_executable(sweep_tests tests/sweep_tests.cpp src/resources.qrc)
-target_link_libraries(sweep_tests PRIVATE sweep_core Qt6::Test)
+target_link_libraries(sweep_tests PRIVATE sweep_core Qt6::Test Qt6::QuickTest)
 add_test(NAME sweep_tests COMMAND sweep_tests)
 set_tests_properties(sweep_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 

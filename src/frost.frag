@@ -11,17 +11,12 @@ layout(std140, binding = 0) uniform buf {
 layout(binding = 1) uniform sampler2D source;
 
 void main() {
-    // Clip the shared wallpaper in local coordinates. Even a long scrolling
+    // Clip the shared background in local coordinates. Even a long scrolling
     // list needs no card-sized texture or separate alpha mask.
     vec2 q = abs((qt_TexCoord0 - 0.5) * cardSize) - cardSize * 0.5 + corner;
     float distanceToEdge = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - corner;
     float coverage = 1.0 - smoothstep(-1.0, 0.0, distanceToEdge);
     vec2 center = region.xy + qt_TexCoord0 * region.zw;
-    vec2 delta = region.zw / cardSize * 12.0;
-    vec3 blur = (textureLod(source, center + delta, 2.6).rgb
-               + textureLod(source, center - delta, 2.6).rgb
-               + textureLod(source, center + vec2(delta.x, -delta.y), 2.6).rgb
-               + textureLod(source, center - vec2(delta.x, -delta.y), 2.6).rgb) * 0.25;
-    float luma = dot(blur, vec3(0.2126, 0.7152, 0.0722));
-    fragColor = vec4(mix(vec3(luma), blur, 1.22) + 0.04, 1.0) * coverage * qt_Opacity;
+    // The mip chain already averages the fine grain over a soft footprint.
+    fragColor = textureLod(source, center, 2.0) * coverage * qt_Opacity;
 }

@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
-import QtQuick.Dialogs
 import QtQuick.Layouts
 
 ApplicationWindow {
@@ -25,11 +24,13 @@ ApplicationWindow {
     property int scrollTick: 0
     onCompactModeChanged: if (!compactMode) mobileMenuOpen = false
 
-    // Spatial Glassmorphism palette (inspired by dark architectural frosted glass)
-    readonly property color bgCanvas: "#08090C"
-    readonly property color cardDark: Qt.rgba(30/255, 32/255, 38/255, backend.glassOpacity)
-    readonly property color cardDarkRaised: Qt.rgba(48/255, 51/255, 60/255, Math.min(0.92, backend.glassOpacity + 0.14))
-    readonly property color cardInset: Qt.rgba(16/255, 18/255, 22/255, Math.min(0.86, backend.glassOpacity + 0.08))
+    readonly property color bgCanvas: "#1d1e20"
+    readonly property string grainTile: "qrc:/grain.pgm"
+    readonly property real grainOpacity: backend.grainStrength * 0.60
+    readonly property color cardTint: "#2b2c2f"
+    readonly property color cardDark: Qt.alpha(cardTint, backend.glassOpacity)
+    readonly property color cardDarkRaised: Qt.rgba(58/255, 59/255, 63/255, Math.min(0.92, backend.glassOpacity + 0.14))
+    readonly property color cardInset: Qt.rgba(17/255, 18/255, 20/255, Math.min(0.86, backend.glassOpacity + 0.08))
     readonly property color lineDark: Qt.rgba(1, 1, 1, 0.14)
     readonly property color lineStrong: Qt.rgba(1, 1, 1, 0.26)
     readonly property color titanium: "#F4F4F5"
@@ -51,11 +52,58 @@ ApplicationWindow {
     onMonitorPageChanged: backend.setMonitorPage(monitorPage)
     property string previewId: "cleanup"
     property string appSearchQuery: ""
+    readonly property bool updatesPage: currentPage === "updates"
+    readonly property string updateSummary: {
+        const u = backend.updates
+        if (u.upgrading) return qsTr("Upgrading…")
+        if (u.checking) return qsTr("Checking…")
+        if (u.failed) return qsTr("Review required")
+        if (!u.checkedAt) return qsTr("Not checked")
+        return u.pending ? qsTr("%n updates", "", u.pending) : qsTr("Up to date")
+    }
+    onClosing: function(event) {
+        if (backend.updates.upgrading) {
+            event.accepted = false
+            win.navigateTo("updates")
+        }
+    }
+    readonly property bool cleanupPage: currentPage === "cleanup"
+    readonly property bool cacheBusy: backend.scanning || backend.cleaning || backend.runningCommand
+    readonly property var userCaches: backend.cleanupItems.filter(item => !item.systemOnly)
+    readonly property var chosenCaches: userCaches.filter(item => item.selected)
+    readonly property bool hasPreviews: userCaches.some(item => item.impact === "low")
+    readonly property bool recommendsOnly: chosenCaches.length > 0 && chosenCaches.every(item => item.impact === "low")
+    readonly property bool networkSelected: chosenCaches.some(item => item.impact === "network")
+    readonly property bool keepSelected: chosenCaches.some(item => item.impact === "keep")
+    readonly property string chosenSize: backend.formatSize(backend.selectedReclaimableBytes)
+    property bool showCachePaths: false
+    property bool showMaintenance: false
+    readonly property var maintenanceEffects: ({
+        pacman: qsTr("Older packages may no longer be available for offline rollback."),
+        journal: qsTr("Trims archived logs toward 200 MB. You may lose information needed for troubleshooting."),
+        orphans: qsTr("Uninstalls orphan packages and unused dependencies. You may still use them directly."),
+        drop_caches: qsTr("Reading files may slow down until the memory cache fills again."),
+        flush_dns: qsTr("The next connection may need a new DNS lookup."),
+        reset_failed: qsTr("Clears failure indicators without fixing or restarting services."),
+        trim_ssd: qsTr("Tells mounted SSDs which blocks are unused. Recovery of deleted data may be impossible.")
+    })
     property string pendingTrashPath: ""
     property string pendingTrashName: ""
     property bool pendingTrashIsDup: false
     property int pendingKillPid: -1
     property string pendingKillName: ""
+    readonly property var privacyEffects: ({
+        recent: qsTr("Removes the recent files list. Your files stay in place."),
+        trash: qsTr("Permanently deletes everything in the home Trash. You cannot restore it afterwards."),
+        clipboard: qsTr("Clears the current clipboard. Save anything you still need before continuing."),
+        bash_history: qsTr("Read only. Your command history will stay in place.")
+    })
+    function reviewClipboard() {
+        pendingPrivacyId = "clipboard"
+        pendingPrivacyName = qsTr("Clipboard")
+        privacyConfirmDialog.open()
+    }
+
     property string pendingPrivacyId: ""
     property string pendingPrivacyName: ""
     property string pendingMaintId: ""
@@ -68,6 +116,7 @@ ApplicationWindow {
         { id: "duplicates", icon: "󰆏", label: qsTr("Duplicates") },
         { id: "files",      icon: "󰋊", label: qsTr("Large Files") },
         { id: "apps",       icon: "󰏖", label: qsTr("Uninstaller") },
+        { id: "updates",    icon: "󰚰", label: qsTr("Software updates") },
         { id: "startup",    icon: "󰐥", label: qsTr("Startup") },
         { id: "privacy",    icon: "󰒃", label: qsTr("Privacy") },
         { id: "health",     icon: "󰍛", label: qsTr("Health") }
@@ -160,7 +209,7 @@ ApplicationWindow {
                 selectedBytes: Number(backend.selectedReclaimableBytes) || 0,
                 scanning: backend.scanning,
                 cleaning: backend.cleaning,
-                title: qsTr("Reclaimable"),
+                title: qsTr("User caches"),
                 subtitle: qsTr("Selected")
             }
         }
@@ -258,24 +307,30 @@ ApplicationWindow {
         (activeFocusItem.toString().indexOf("TextInput") >= 0 ||
          activeFocusItem.toString().indexOf("TextField") >= 0)
 
-    Shortcut { sequence: "Space"; onActivated: if (!win.typingFocus) {
-        if (win.currentPage === "files") backend.scanLargeFiles()
+    Shortcut { sequence: "Space"; enabled: !cleanConfirmDialog.visible && !(activeFocusItem instanceof AbstractButton); onActivated: if (!win.typingFocus) {
+        if (win.updatesPage) backend.checkSystemUpdates()
+        else if (win.currentPage === "files") backend.scanLargeFiles()
         else if (win.currentPage === "duplicates") backend.scanDuplicates()
         else backend.startScan()
     }}
-    Shortcut { sequence: "J"; onActivated: if (!win.typingFocus) win.stepPage(1) }
-    Shortcut { sequence: "K"; onActivated: if (!win.typingFocus) win.stepPage(-1) }
-    Shortcut { sequence: "R"; onActivated: if (!win.typingFocus) backend.refreshHealth() }
-    Shortcut { sequence: "Ctrl+R"; onActivated: backend.refreshHealth() }
-    Shortcut { sequence: "Ctrl+,"; onActivated: settingsPopup.opened ? settingsPopup.close() : settingsPopup.open() }
-    Shortcut { sequence: "?"; onActivated: if (!win.typingFocus) { helpPopup.opened ? helpPopup.close() : helpPopup.open() } }
-    Shortcut { sequence: "Q"; onActivated: if (!win.typingFocus) Qt.quit() }
+    Shortcut { sequence: "J"; enabled: !cleanConfirmDialog.visible; onActivated: if (!win.typingFocus) win.stepPage(1) }
+    Shortcut { sequence: "K"; enabled: !cleanConfirmDialog.visible; onActivated: if (!win.typingFocus) win.stepPage(-1) }
+    function refreshCurrent() {
+        if (updatesPage) backend.checkSystemUpdates()
+        else backend.refreshHealth()
+    }
+    Shortcut { sequence: "R"; onActivated: if (!win.typingFocus) win.refreshCurrent() }
+    Shortcut { sequence: "Ctrl+R"; onActivated: win.refreshCurrent() }
+    Shortcut { sequence: "Ctrl+,"; enabled: !cleanConfirmDialog.visible; onActivated: settingsPopup.opened ? settingsPopup.close() : settingsPopup.open() }
+    Shortcut { sequence: "?"; enabled: !cleanConfirmDialog.visible; onActivated: if (!win.typingFocus) { helpPopup.opened ? helpPopup.close() : helpPopup.open() } }
+    Shortcut { sequence: "Q"; onActivated: if (!win.typingFocus) win.close() }
 
-    // Real Spatial Frosted Glass card (blurred wallpaper backdrop + specular rim)
+    // Only the tint varies by purpose. Every card follows the same glass setting.
     component BentoCard: Rectangle {
         id: glassCard
         property bool glassBackdrop: true
-        property color glassFill: win.cardDark
+        property color glassTint: win.cardTint
+        readonly property color glassFill: Qt.alpha(glassTint, backend.glassOpacity)
         radius: 20
         color: "transparent"
         border.color: win.lineDark
@@ -286,8 +341,9 @@ ApplicationWindow {
             id: glassSlice
             anchors.fill: parent
             z: -3
-            visible: glassCard.glassBackdrop && !!reducedWallpaper.sourceItem
-            property var source: reducedWallpaper
+            visible: glassCard.glassBackdrop && !!reducedBackdrop.sourceItem
+            opacity: backend.glassOpacity
+            property var source: reducedBackdrop
             property real corner: glassCard.radius
             property size cardSize: Qt.size(width, height)
             property rect region: Qt.rect(0, 0, 1, 1)
@@ -329,9 +385,9 @@ ApplicationWindow {
             z: -1
             radius: glassCard.radius
             gradient: Gradient {
-                GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.11) }
-                GradientStop { position: 0.35; color: Qt.rgba(1, 1, 1, 0.025) }
-                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.14) }
+                GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.075) }
+                GradientStop { position: 0.4; color: Qt.rgba(1, 1, 1, 0.018) }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.08) }
             }
         }
 
@@ -420,6 +476,8 @@ ApplicationWindow {
     component PillButton: Button {
         id: pb
         property string caption: ""
+        text: caption
+        HoverHandler { cursorShape: pb.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
         property color fill: win.titanium
         property color hoverFill: win.titaniumHover
         property color ink: win.textDark
@@ -434,8 +492,8 @@ ApplicationWindow {
             implicitHeight: 36
             radius: 18
             color: !pb.enabled ? Qt.rgba(1, 1, 1, 0.06) : (pb.hovered ? pb.hoverFill : pb.fill)
-            border.color: !pb.enabled ? win.lineDark : pb.strokeColor
-            border.width: pb.strokeColor.a > 0 || !pb.enabled ? 1 : 0
+            border.color: pb.visualFocus ? win.ice : !pb.enabled ? win.lineDark : pb.strokeColor
+            border.width: pb.visualFocus ? 2 : pb.strokeColor.a > 0 || !pb.enabled ? 1 : 0
             Behavior on color { ColorAnimation { duration: 120 } }
         }
         contentItem: Text {
@@ -496,7 +554,9 @@ ApplicationWindow {
             cursorShape: Qt.PointingHandCursor
             onClicked: parent.pressed()
         }
-        ToolTip.visible: tip.length > 0 && cMouse.containsMouse
+        ToolTip.visible: tip.length > 0 && cMouse.containsMouse && !win.mobileMenuOpen
+                         && !settingsPopup.visible && !helpPopup.visible
+        ToolTip.delay: 350
         ToolTip.text: tip
     }
 
@@ -534,40 +594,6 @@ ApplicationWindow {
     }
 
     // macOS-style precision rounded checkbox
-    component MacCheckBox: Item {
-        id: mcb
-        property bool checked: false
-        signal toggled(bool value)
-        implicitWidth: 20
-        implicitHeight: 20
-        opacity: enabled ? 1.0 : 0.35
-
-        Rectangle {
-            anchors.centerIn: parent
-            width: 18; height: 18; radius: 5
-            color: mcb.checked ? win.titanium : "#16161B"
-            border.color: mcb.checked ? win.titanium : (mcbMouse.containsMouse ? win.lineStrong : Qt.rgba(1, 1, 1, 0.22))
-            border.width: 1
-            Behavior on color { ColorAnimation { duration: 110 } }
-            Text {
-                anchors.centerIn: parent
-                visible: mcb.checked
-                text: "✓"
-                color: win.textDark
-                font.pixelSize: 11
-                font.weight: Font.DemiBold
-            }
-        }
-        MouseArea {
-            id: mcbMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            enabled: mcb.enabled
-            cursorShape: Qt.PointingHandCursor
-            onClicked: mcb.toggled(!mcb.checked)
-        }
-    }
-
     // Refined macOS ghost pill action button (replaces bare flat Material buttons)
     component GhostActionBtn: Rectangle {
         id: gab
@@ -719,54 +745,40 @@ ApplicationWindow {
         Text { text: parent.valueText; color: win.textLight; font.pixelSize: 11; font.weight: Font.Medium }
     }
 
-    // Spatial Glassmorphism root canvas: Full-bleed Wallpaper + Pre-blurred Frosted Backdrop
+    component Graphite: Rectangle {
+        gradient: Gradient {
+            GradientStop { position: 0; color: "#2d2e31" }
+            GradientStop { position: 0.48; color: win.bgCanvas }
+            GradientStop { position: 1; color: "#131416" }
+        }
+    }
+
     Item {
         id: rootCanvas
         anchors.fill: parent
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
 
-        // Fallback deep obsidian gradient when no wallpaper is selected
-        Rectangle {
+        Graphite {
+            id: pageBackground
             anchors.fill: parent
-            z: -3
-            gradient: Gradient {
-                GradientStop { position: 0.0; color: "#0D1017" }
-                GradientStop { position: 0.5; color: "#090B10" }
-                GradientStop { position: 1.0; color: "#06070A" }
+            z: -1
+            // Keep the texture stationary and at its native scale on resize.
+            Image {
+                anchors.fill: parent
+                source: win.grainTile
+                fillMode: Image.Tile
+                smooth: false
+                opacity: win.grainOpacity
             }
         }
 
-        // Sharp full-bleed background wallpaper (visible through gaps between frosted glass cards)
-        Image {
-            id: bgWallpaper
-            anchors.fill: parent
-            z: -2
-            source: backend.wallpaperUrl
-            fillMode: Image.PreserveAspectCrop
-            smooth: true
-            // Size buckets avoid a fresh decode on every resize event.
-            sourceSize: Qt.size(Math.min(3072, Math.ceil(width * Screen.devicePixelRatio / 384) * 384),
-                                Math.min(2048, Math.ceil(height * Screen.devicePixelRatio / 256) * 256))
-            cache: false
-            retainWhileLoading: true
-            asynchronous: true
-        }
-
-        // Adjustable ambient dark tint over wallpaper for crisp text legibility
-        Rectangle {
-            anchors.fill: parent
-            z: -1
-            color: Qt.rgba(6/255, 8/255, 12/255, backend.bgDim)
-        }
-
-        // One small mip chain shared by all the cards. Redraw it only when
-        // the wallpaper or its crop changes, never on scroll or animation.
+        // Share a single softened backdrop across the glass surfaces.
         ShaderEffectSource {
-            id: reducedWallpaper
+            id: reducedBackdrop
             anchors.fill: parent
             visible: false
-            sourceItem: bgWallpaper.status === Image.Ready && GraphicsInfo.api !== GraphicsInfo.Software ? bgWallpaper : null
+            sourceItem: GraphicsInfo.api !== GraphicsInfo.Software ? pageBackground : null
             textureSize: Qt.size(Math.ceil(width / 4), Math.ceil(height / 4))
             smooth: true
             mipmap: true
@@ -795,7 +807,7 @@ ApplicationWindow {
             CircleIconBtn {
                 glyph: ""
                 tip: qsTr("Refresh")
-                onPressed: backend.refreshHealth()
+                onPressed: win.refreshCurrent()
             }
             CircleIconBtn {
                 glyph: "⚙"
@@ -832,7 +844,7 @@ ApplicationWindow {
             width: 176
             visible: !win.compactMode || win.mobileMenuOpen
             radius: 23
-            color: Qt.rgba(.095, .105, .13, win.compactMode ? .98 : Math.min(.94, backend.glassOpacity + .24))
+            color: Qt.alpha("#202124", win.compactMode ? .98 : backend.glassOpacity)
             border.color: win.lineDark
             MouseArea { anchors.fill: parent }
             ColumnLayout {
@@ -858,7 +870,7 @@ ApplicationWindow {
                         objectName: "nav-" + modelData.id
                         readonly property bool selected: win.currentPage === modelData.id
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Math.min(44, (sidebar.height - 160) / 8)
+                        Layout.preferredHeight: Math.min(44, (sidebar.height - 160) / win.navItems.length)
                         hoverEnabled: true
                         text: modelData.label
                         onClicked: win.navigateTo(modelData.id)
@@ -1052,11 +1064,12 @@ ApplicationWindow {
                         // ==================== HEADER ROW (Overview & Subpages) ====================
                         GridLayout {
                             Layout.fillWidth: true
-                            columns: win.compactMode ? 1 : 2
-                            columnSpacing: 24
+                            columns: win.compactMode && !win.cleanupPage && !win.updatesPage ? 1 : 2
+                            columnSpacing: win.cleanupPage || win.updatesPage ? 10 : 24
                             rowSpacing: 12
 
                             ColumnLayout {
+                                Layout.fillWidth: win.cleanupPage || win.updatesPage
                                 spacing: 3
                                 Text {
                                     text: win.currentPage === "overview" ? qsTr("System Optimizer") : win.pageTitle(win.currentPage)
@@ -1066,7 +1079,7 @@ ApplicationWindow {
                                     font.letterSpacing: -0.5
                                 }
                                 Text {
-                                    color: win.textDim
+                                    color: win.cleanupPage || win.updatesPage ? win.textSecondary : win.textDim
                                     font.pixelSize: 12
                                     font.weight: Font.Normal
                                     wrapMode: Text.WordWrap
@@ -1074,8 +1087,11 @@ ApplicationWindow {
                                     text: {
                                         if (win.currentPage === "overview")
                                             return backend.hasScanned ? qsTr("Found %1 to review").arg(backend.formatSize(backend.totalReclaimableBytes)) : qsTr("Ready to optimize your system")
+                                        if (win.updatesPage)
+                                            return !backend.updates.checking && backend.updates.checkedAt
+                                                ? qsTr("%1  ·  Last checked at %2").arg(win.updateSummary).arg(backend.updates.checkedAt) : win.updateSummary
                                         if (win.currentPage === "cleanup")
-                                            return backend.hasScanned ? qsTr("Selected: %1").arg(backend.formatSize(backend.selectedReclaimableBytes)) : qsTr("Run a scan to inspect reclaimable caches.")
+                                            return backend.statusText && !backend.statusIsError ? backend.statusText : qsTr("Scanning only measures space. Nothing is deleted until you confirm.")
                                         if (win.currentPage === "duplicates")
                                             return backend.duplicateGroupCount > 0 ? qsTr("Potential savings: %1").arg(backend.formatSize(backend.duplicateSavingsBytes)) : qsTr("Find identical files in ~/Downloads (≥ 1 MB).")
                                         if (win.currentPage === "files")
@@ -1148,7 +1164,7 @@ ApplicationWindow {
                                         font.letterSpacing: -0.6
                                     }
                                     Text {
-                                        text: backend.hasScanned ? qsTr("Reclaimable: %1").arg(backend.formatSize(backend.selectedReclaimableBytes)) : qsTr("Orphan Packages")
+                                        text: backend.hasScanned ? qsTr("User caches") : qsTr("Orphan Packages")
                                         color: win.textDim
                                         font.pixelSize: 11
                                     }
@@ -1161,25 +1177,20 @@ ApplicationWindow {
                                 Layout.alignment: win.compactMode ? Qt.AlignLeft : (Qt.AlignRight | Qt.AlignVCenter)
                                 spacing: 10
 
-                                // Cleanup controls
                                 PillButton {
-                                    visible: win.currentPage === "cleanup" && backend.cleanupItems.length > 0
-                                    caption: qsTr("Select Safe")
-                                    fill: "transparent"; hoverFill: win.cardDarkRaised; ink: win.textSecondary; strokeColor: win.lineStrong
-                                    onClicked: backend.selectAllUserCleanup(true)
-                                }
-                                PillButton {
-                                    visible: win.currentPage === "cleanup"
-                                    enabled: !backend.scanning && !backend.cleaning
-                                    caption: qsTr("Scan")
-                                    fill: win.cardDarkRaised; hoverFill: "#24242B"; ink: win.textLight; strokeColor: win.lineStrong
+                                    visible: win.cleanupPage
+                                    enabled: !win.cacheBusy
+                                    caption: backend.scanning ? qsTr("Scanning...") : backend.hasScanned ? qsTr("Scan again") : qsTr("Scan")
+                                    fill: win.cardDarkRaised; hoverFill: "#393c44"; ink: win.textLight; strokeColor: win.lineStrong
                                     onClicked: backend.startScan()
                                 }
+
                                 PillButton {
-                                    visible: win.currentPage === "cleanup"
-                                    enabled: !backend.cleaning && backend.selectedReclaimableBytes > 0
-                                    caption: backend.cleaning ? qsTr("Cleaning...") : qsTr("Clean Selected")
-                                    onClicked: cleanConfirmDialog.open()
+                                    visible: win.updatesPage
+                                    objectName: "checkUpdates"
+                                    enabled: !backend.runningCommand && !backend.updates.checking
+                                    caption: qsTr("Check again")
+                                    onClicked: backend.checkSystemUpdates()
                                 }
 
                                 // Duplicates control
@@ -1218,31 +1229,34 @@ ApplicationWindow {
                                 }
                                 PillButton {
                                     visible: win.currentPage === "privacy"
-                                    caption: qsTr("Clear")
-                                    onClicked: backend.clearClipboard()
+                                    caption: qsTr("Clear clipboard")
+                                    onClicked: win.reviewClipboard()
                                 }
                             }
                         }
 
-                        // Each page shares the same native 3D viewport.
+                        // Native 3D viewport for monitoring and cleanup modules.
                         GridLayout {
+                            visible: !win.updatesPage
                             Layout.fillWidth: true
-                            columns: win.compactMode ? 1 : 2
+                            columns: win.cleanupPage ? 2 : win.compactMode ? 1 : 2
                             columnSpacing: 16
                             rowSpacing: 16
 
                             // Interactive scene and live readings
                             BentoCard {
+                                visible: !win.cleanupPage || (win.width >= 720 && GraphicsInfo.api === GraphicsInfo.OpenGL && (!threeLoader.item || !threeLoader.item.failed))
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: win.compactMode ? -1 : 620
-                                implicitHeight: win.currentPage === "overview" ? 298 : 244
+                                implicitHeight: win.cleanupPage ? 172 : win.currentPage === "overview" ? 298 : 244
 
                                 ColumnLayout {
                                     anchors.fill: parent
-                                    anchors.margins: 14
+                                    anchors.margins: win.cleanupPage ? 9 : 14
                                     spacing: 6
 
                                     RowLayout {
+                                        visible: !win.cleanupPage
                                         Layout.fillWidth: true
                                         Layout.leftMargin: 4
                                         Layout.rightMargin: 4
@@ -1268,7 +1282,7 @@ ApplicationWindow {
                                         Loader {
                                             id: threeLoader
                                             anchors.fill: parent
-                                            active: GraphicsInfo.api === GraphicsInfo.OpenGL
+                                            active: !win.updatesPage && GraphicsInfo.api === GraphicsInfo.OpenGL
                                             visible: item !== null && !item.failed
                                             source: "qrc:/ThreeScene.qml"
                                             readonly property bool inViewport: {
@@ -1280,7 +1294,7 @@ ApplicationWindow {
                                                 item.sceneMode = Qt.binding(() => win.currentPage)
                                                 item.payload = Qt.binding(() => win.currentScenePayload)
                                                 item.paused = Qt.binding(() => !win.visible || win.visibility === Window.Minimized
-                                                    || !threeLoader.inViewport || win.mobileMenuOpen || settingsPopup.visible || helpPopup.visible)
+                                                    || !threeLoader.inViewport || win.mobileMenuOpen || settingsPopup.visible || helpPopup.visible || cleanConfirmDialog.visible)
                                                 item.wheelScrolled.connect((angleY, pixelY) => mainScroll.scrollByWheel(angleY, pixelY))
                                             }
                                         }
@@ -1303,8 +1317,67 @@ ApplicationWindow {
                                 }
                             }
 
-                            // RIGHT: Contextual Precision Summary Card (Catalyst / Control AI inspired)
                             BentoCard {
+                                visible: win.cleanupPage
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 475
+                                Layout.fillHeight: true
+                                implicitHeight: Math.max(win.width < 720 ? 98 : 172, advice.implicitHeight + (win.width < 720 ? 26 : 36))
+                                objectName: "cleanupAdvice"
+                                glassTint: win.keepSelected ? "#3b3026" : win.hasPreviews && !win.networkSelected ? "#1e3630" : "#253342"
+                                ColumnLayout {
+                                    id: advice
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.margins: win.width < 720 ? 14 : 20
+                                    spacing: win.width < 720 ? 6 : 10
+                                    RowLayout {
+                                        visible: win.width >= 720
+                                        spacing: 8
+                                        LineIcon {
+                                            name: win.keepSelected ? "alert" : "shield"
+                                            ink: adviceTitle.color
+                                        }
+                                        Text {
+                                            id: adviceTitle
+                                            text: qsTr("Cleanup advice")
+                                            color: win.keepSelected ? "#ffc17c" : win.hasPreviews && !win.networkSelected ? "#75e7bc" : "#a3ccff"
+                                            font.pixelSize: 13
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: backend.scanning ? qsTr("Checking your caches…")
+                                            : !backend.hasScanned ? qsTr("Start with a scan")
+                                            : win.keepSelected ? qsTr("Review before deleting")
+                                            : win.networkSelected ? qsTr("You may need a connection")
+                                            : win.hasPreviews ? qsTr("Just clear thumbnails")
+                                            : qsTr("No low-impact items found")
+                                        color: win.textLight
+                                        font.pixelSize: win.width < 720 ? 17 : 21
+                                        font.weight: Font.DemiBold
+                                        wrapMode: Text.Wrap
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: win.keepSelected ? qsTr("Your selection could affect working tools or local edits. Deselect anything you are unsure about.")
+                                            : !backend.hasScanned || backend.scanning ? qsTr("Only standard thumbnail previews are preselected. Other caches stay unchecked.")
+                                            : win.networkSelected ? qsTr("Close the affected apps first. Keep these caches if you are offline or using a metered connection.")
+                                            : win.hasPreviews ? qsTr("Previews are rebuilt automatically. Leave the other caches alone if you need offline access or use development tools.")
+                                            : qsTr("You can leave everything as it is. There is no need to clear caches routinely.")
+                                        color: "#d3dce2"
+                                        font.pixelSize: 13
+                                        lineHeight: 1.2
+                                        wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
+
+                            // RIGHT: Contextual Precision Summary Card
+                            BentoCard {
+                                visible: !win.cleanupPage
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: win.compactMode ? -1 : 380
                                 implicitHeight: win.currentPage === "overview" ? 298 : 244
@@ -1325,7 +1398,7 @@ ApplicationWindow {
                                             Layout.fillWidth: true
                                             ColumnLayout {
                                                 spacing: 2
-                                                Text { text: qsTr("Smart Scan"); color: win.textDim; font.pixelSize: 11 }
+                                                Text { text: backend.hasScanned ? qsTr("Selected") : qsTr("Smart Scan"); color: win.textDim; font.pixelSize: 11 }
                                                 Text {
                                                     text: backend.hasScanned ? backend.formatSize(backend.selectedReclaimableBytes) : "0 B"
                                                     color: win.textLight
@@ -1337,12 +1410,12 @@ ApplicationWindow {
                                             Item { Layout.fillWidth: true }
                                             PillButton {
                                                 objectName: "scanButton"
-                                                enabled: !backend.scanning && !backend.cleaning
-                                                caption: backend.scanning ? qsTr("Scanning...") : qsTr("Smart Scan")
+                                                enabled: !win.cacheBusy
+                                                caption: backend.scanning ? qsTr("Scanning...") : backend.hasScanned ? qsTr("Review") : qsTr("Smart Scan")
                                                 fill: win.titanium
                                                 hoverFill: win.titaniumHover
                                                 ink: win.textDark
-                                                onClicked: backend.startScan()
+                                                onClicked: backend.hasScanned ? win.navigateTo("cleanup") : backend.startScan()
                                             }
                                         }
 
@@ -1450,7 +1523,6 @@ ApplicationWindow {
                                                 Text {
                                                     color: win.textDim; font.pixelSize: 11
                                                     text: {
-                                                        if (win.currentPage === "cleanup") return qsTr("Caches")
                                                         if (win.currentPage === "duplicates") return qsTr("Duplicates")
                                                         if (win.currentPage === "files") return qsTr("Large Files")
                                                         if (win.currentPage === "apps") return qsTr("Uninstaller")
@@ -1465,7 +1537,6 @@ ApplicationWindow {
                                                     font.weight: Font.Medium
                                                     font.letterSpacing: -0.5
                                                     text: {
-                                                        if (win.currentPage === "cleanup") return backend.hasScanned ? backend.formatSize(backend.totalReclaimableBytes) : "0 B"
                                                         if (win.currentPage === "duplicates") return backend.formatSize(backend.duplicateSavingsBytes)
                                                         if (win.currentPage === "files") return String(backend.largeFiles.length)
                                                         if (win.currentPage === "apps") return String(backend.installedApps.length)
@@ -1478,7 +1549,6 @@ ApplicationWindow {
                                             Item { Layout.fillWidth: true }
                                             DataChip {
                                                 label: {
-                                                    if (win.currentPage === "cleanup") return qsTr("%1 items").arg(backend.cleanupItems.length)
                                                     if (win.currentPage === "duplicates") return qsTr("%1 groups").arg(backend.duplicateGroupCount)
                                                     if (win.currentPage === "files") return backend.largeFilesThresholdMb + " MB+"
                                                     if (win.currentPage === "apps") return qsTr("%1 pkgs").arg(backend.installedApps.length)
@@ -1496,7 +1566,6 @@ ApplicationWindow {
                                             barHeight: 14
                                             count: 26
                                             activeColor: {
-                                                if (win.currentPage === "cleanup") return win.amber
                                                 if (win.currentPage === "duplicates") return win.ice
                                                 if (win.currentPage === "files") return win.amber
                                                 if (win.currentPage === "startup") return win.emerald
@@ -1505,7 +1574,6 @@ ApplicationWindow {
                                                 return win.titanium
                                             }
                                             percent: {
-                                                if (win.currentPage === "cleanup") return backend.totalReclaimableBytes > 0 ? (backend.selectedReclaimableBytes / backend.totalReclaimableBytes) * 100 : 0
                                                 if (win.currentPage === "duplicates") return Math.min(100, backend.duplicateGroupCount * 14)
                                                 if (win.currentPage === "files") return Math.min(100, backend.largeFiles.length * 8)
                                                 if (win.currentPage === "apps") return Math.min(100, backend.installedApps.length * 0.4)
@@ -1835,11 +1903,11 @@ ApplicationWindow {
                                     RowLayout {
                                         Layout.fillWidth: true
                                         Text { text: qsTr("System Updates"); color: win.textDim; font.pixelSize: 11; Layout.fillWidth: true }
-                                        GhostActionBtn { caption: qsTr("Check"); onClicked: backend.checkSystemUpdates() }
+                                        GhostActionBtn { caption: qsTr("View All"); onClicked: win.navigateTo("updates") }
                                     }
                                     Text {
-                                        text: backend.pendingUpdates < 0 ? "—" : (backend.pendingUpdates === 0 ? qsTr("Up to date") : qsTr("%1 updates").arg(backend.pendingUpdates))
-                                        color: backend.pendingUpdates > 0 ? win.amber : win.emerald
+                                        text: win.updateSummary
+                                        color: backend.updates.failed ? win.rose : backend.updates.pending > 0 ? win.amber : win.emerald
                                         font.pixelSize: 15; font.weight: Font.DemiBold
                                     }
                                 }
@@ -1910,103 +1978,406 @@ ApplicationWindow {
                             }
                         }
 
-                        // ==================== CLEANUP LIST + QUICK MAINTENANCE ====================
                         ColumnLayout {
-                            visible: win.currentPage === "cleanup"
+                            id: updatePanel
+                            visible: win.updatesPage
                             Layout.fillWidth: true
-                            spacing: 14
-
-                            BentoCard {
-                                visible: backend.cleanupItems.length === 0
-                                Layout.fillWidth: true; implicitHeight: 138
-                                ColumnLayout {
-                                    anchors.centerIn: parent
-                                    width: Math.min(parent.width - 48, 480)
-                                    spacing: 8
-                                    Rectangle {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        width: 38; height: 38; radius: 19
-                                        color: win.cardDarkRaised; border.color: win.lineStrong; border.width: 1
-                                        Text { anchors.centerIn: parent; text: "󰃢"; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 15; color: win.amber }
-                                    }
-                                    Text { Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; text: backend.scanning ? qsTr("Scanning caches...") : qsTr("Nothing to clean yet. Click Smart Scan or press Space."); color: win.textLight; font.pixelSize: 13; font.weight: Font.Medium }
-                                    Text { Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; text: qsTr("User & browser caches, yay, uv, thumbnails, and read-only system caches."); color: win.textDim; font.pixelSize: 11 }
-                                }
+                            spacing: 16
+                            readonly property var packages: {
+                                const list = []
+                                for (const source of backend.updates.sources)
+                                    for (const pkg of source.items)
+                                        list.push({ pkg: pkg, sourceId: source.id })
+                                return list
                             }
 
-                            BentoCard {
-                                visible: backend.cleanupItems.length > 0
-                                Layout.fillWidth: true; implicitHeight: cleanupCol.implicitHeight
-                                ColumnLayout {
-                                    id: cleanupCol; anchors.fill: parent; spacing: 0
-                                    Repeater {
-                                        model: backend.cleanupItems
-                                        Rectangle {
-                                            id: cleanRow; required property var modelData; required property int index
-                                            readonly property string displayName: win.itemTitles[modelData.id] || modelData.name
-                                            Layout.fillWidth: true; implicitHeight: Math.max(58, cleanRowInner.implicitHeight + 14)
-                                            color: cleanRowMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.03) : "transparent"
-                                            MouseArea { id: cleanRowMouse; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+                            GridLayout {
+                                id: updateGrid
+                                Layout.fillWidth: true
+                                columns: width < 685 ? 1 : width >= 1000 ? backend.updates.sources.length : 2
+                                columnSpacing: 14; rowSpacing: 14
+                                Repeater {
+                                    model: backend.updates.sources.length
+                                    BentoCard {
+                                        id: updateCard
+                                        required property int index
+                                        readonly property var source: backend.updates.sources[index]
+                                        readonly property bool system: source.id === "system"
+                                        readonly property bool error: ["failed", "error", "denied", "remaining"].includes(source.state)
+                                        readonly property bool busy: ["installing", "checking"].includes(source.state)
+                                        readonly property bool locked: system && !busy && !source.authorized && source.items.length > 0
+                                        readonly property color tint: error ? "#ffa09e" : locked ? "#f4c37e" : system ? "#95caff" : "#79e7be"
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        Layout.preferredWidth: 380
+                                        implicitHeight: updateInfo.implicitHeight + 40
+                                        objectName: "updateCard-" + source.id
+                                        glassTint: system ? "#233141" : "#1c352f"
+
+                                        ColumnLayout {
+                                            id: updateInfo
+                                            anchors.fill: parent
+                                            anchors.margins: 20
+                                            spacing: 12
                                             RowLayout {
-                                                id: cleanRowInner; anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; spacing: 12
-                                                MacCheckBox { enabled: !cleanRow.modelData.systemOnly; checked: cleanRow.modelData.selected; onToggled: function(val) { backend.toggleCleanupItem(cleanRow.modelData.id, val) } }
-                                                ColumnLayout {
-                                                    Layout.fillWidth: true; spacing: 2
-                                                    Text { text: cleanRow.displayName; color: win.textLight; font.pixelSize: 13; font.weight: Font.Medium; elide: Text.ElideRight; Layout.fillWidth: true }
-                                                    Text { text: cleanRow.modelData.systemOnly ? cleanRow.modelData.commandHint : cleanRow.modelData.description; color: win.textDim; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
-                                                }
-                                                DataChip {
-                                                    label: cleanRow.modelData.sizeText
-                                                    ink: cleanRow.modelData.systemOnly ? win.textSecondary : win.amber
-                                                    bg: cleanRow.modelData.systemOnly ? win.cardDarkRaised : Qt.rgba(229/255, 169/255, 82/255, 0.12)
-                                                    stroke: cleanRow.modelData.systemOnly ? win.lineDark : Qt.rgba(229/255, 169/255, 82/255, 0.28)
-                                                }
-                                                GhostActionBtn {
-                                                    visible: cleanRow.modelData.systemOnly && (cleanRow.modelData.id === "pacman" || cleanRow.modelData.id === "journal")
-                                                    caption: qsTr("Run")
-                                                    onClicked: {
-                                                        win.pendingMaintId = cleanRow.modelData.id
-                                                        win.pendingMaintLabel = cleanRow.displayName
-                                                        maintConfirmDialog.open()
+                                                spacing: 10
+                                                Rectangle {
+                                                    implicitWidth: 40; implicitHeight: 40; radius: 12
+                                                    color: "#14ffffff"
+                                                    LineIcon {
+                                                        anchors.centerIn: parent
+                                                        name: updateCard.system ? "omarchy" : updateCard.source.id === "mise" ? "dev_tools" : "box"
+                                                        ink: updateCard.system ? "#a3cdff" : "#80e3c2"
+                                                        implicitWidth: 23; implicitHeight: 23
                                                     }
                                                 }
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 1
+                                                    Text {
+                                                        Layout.fillWidth: true
+                                                        text: updateCard.system ? qsTr("System software") : updateCard.source.id === "mise" ? qsTr("User tools") : qsTr("User apps")
+                                                        font.pixelSize: 16; font.weight: Font.DemiBold; color: win.textLight; wrapMode: Text.Wrap
+                                                    }
+                                                    Text {
+                                                        text: updateCard.system ? "Omarchy" : updateCard.source.id === "mise" ? "Mise" : "Flatpak"
+                                                        font.pixelSize: 12; color: win.textSecondary
+                                                    }
+                                                }
+                                                DataChip {
+                                                    visible: !updateCard.busy && updateCard.source.state !== "error" && (!updateCard.system || updateCard.source.items.length > 0)
+                                                    label: updateCard.locked ? qsTr("Authorization required") : qsTr("No password")
+                                                    ink: updateCard.tint
+                                                    bg: Qt.rgba(ink.r, ink.g, ink.b, .11)
+                                                    stroke: "transparent"
+                                                }
                                             }
-                                            Rectangle { visible: cleanRow.index < backend.cleanupItems.length - 1; anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.leftMargin: 16; anchors.rightMargin: 16; height: 1; color: win.lineDark }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: {
+                                                    const s = updateCard.source
+                                                    if (s.state === "idle") return qsTr("Not checked")
+                                                    if (s.state === "installing") return qsTr("Upgrading…")
+                                                    if (s.state === "checking") return s.installed ? qsTr("Verifying versions…") : qsTr("Checking…")
+                                                    if (s.state === "error") return qsTr("Check failed")
+                                                    if (s.state === "failed") return qsTr("Upgrade failed")
+                                                    if (s.state === "denied") return qsTr("Authorization expired")
+                                                    if (s.state === "remaining") return qsTr("Updates still available")
+                                                    if (s.state === "current") return s.installed ? qsTr("Upgrade complete") : qsTr("Up to date")
+                                                    return qsTr("%n updates", "", s.items.length)
+                                                }
+                                                font.pixelSize: 23
+                                                font.weight: Font.DemiBold
+                                                color: updateCard.error ? updateCard.tint : win.textLight
+                                                wrapMode: Text.Wrap
+                                            }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: {
+                                                    const s = updateCard.source
+                                                    if (s.state === "remaining") return qsTr("Some updates remain after verification. Check the list again before retrying.")
+                                                    if (s.state === "failed") return updateCard.system
+                                                        ? qsTr("Check the Omarchy update log before retrying.")
+                                                        : qsTr("Some tools may have changed. Check again before retrying.")
+                                                    if (s.state === "error") return qsTr("Could not get the update list. Check the connection and try again.")
+                                                    if (s.state === "installing") return qsTr("Keep Manager open. Versions will be checked when the upgrade finishes.")
+                                                    if (s.state === "checking" || s.state === "idle") return qsTr("Checking available versions without installing anything.")
+                                                    if (updateCard.locked) return qsTr("Passwordless system updates are unavailable. Copy the command to update in a terminal with authorization.")
+                                                    if (updateCard.system) return s.items.length ? qsTr("Full Omarchy update. May remove orphan packages and restart your browser. Save your work first.")
+                                                        : qsTr("No newer repository packages were found.")
+                                                    return s.id === "mise" ? qsTr("Updates installed global tools within your configured versions. Keeps older versions and leaves project settings alone.")
+                                                        : qsTr("Only updates apps and runtimes installed for your account.")
+                                                }
+                                                font.pixelSize: 13
+                                                color: "#d3dce2"
+                                                wrapMode: Text.Wrap
+                                                lineHeight: 1.2
+                                            }
+                                            Item { Layout.fillHeight: true }
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                visible: updateCard.busy || updateCard.source.items.length > 0 || updateCard.error
+                                                ProgressBar {
+                                                    visible: updateCard.busy
+                                                    Layout.fillWidth: true
+                                                    indeterminate: visible
+                                                    Material.accent: updateCard.tint
+                                                }
+                                                Text {
+                                                    visible: updateCard.locked
+                                                    Layout.fillWidth: true
+                                                    text: "omarchy update"; color: "#c2d9f6"; font.family: "monospace"; font.pixelSize: 12
+                                                    elide: Text.ElideRight
+                                                }
+                                                PillButton {
+                                                    objectName: "copyUpdate"
+                                                    visible: updateCard.locked
+                                                    caption: qsTr("Copy command")
+                                                    fill: "#20ffffff"; hoverFill: "#30ffffff"; ink: win.textLight; strokeColor: win.lineStrong
+                                                    onClicked: backend.copyCommand("omarchy update")
+                                                }
+                                                PillButton {
+                                                    visible: updateCard.error && !updateCard.locked
+                                                    caption: qsTr("Check again")
+                                                    enabled: !backend.updates.checking && !win.cacheBusy
+                                                    onClicked: backend.checkSystemUpdates()
+                                                }
+                                                PillButton {
+                                                    objectName: "upgrade-" + updateCard.source.id
+                                                    visible: updateCard.source.state === "ready" && updateCard.source.authorized
+                                                    enabled: visible && !backend.updates.checking && !win.cacheBusy
+                                                    caption: updateCard.system ? qsTr("Upgrade system") : qsTr("Upgrade all")
+                                                    fill: updateCard.tint
+                                                    hoverFill: Qt.lighter(fill, 1.12)
+                                                    onClicked: backend.upgradeSoftware(updateCard.source.id)
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
 
-                            // Quick Maintenance Commands Card (always useful even before scanning!)
+                            RowLayout {
+                                visible: updatePanel.packages.length > 0
+                                Layout.fillWidth: true
+                                Layout.topMargin: 5
+                                Layout.leftMargin: 3; Layout.rightMargin: 3
+                                spacing: 9
+                                Text { text: qsTr("Available versions"); color: win.textLight; font.pixelSize: 17; font.weight: Font.DemiBold }
+                                DataChip { label: String(updatePanel.packages.length) }
+                                Item { Layout.fillWidth: true }
+                                Text { visible: updatePanel.width > 550; text: qsTr("Installed  →  Available"); color: win.textSecondary; font.pixelSize: 12 }
+                            }
+                            ResultCard {
+                                objectName: "updateResults"
+                                rows: win.updatesPage ? updatePanel.packages : []
+                                rowDelegate: Item {
+                                    id: packageRow
+                                    required property var modelData
+                                    required property int index
+                                    readonly property var pkg: modelData.pkg
+                                    readonly property bool narrow: width < 560
+                                    width: ListView.view.width
+                                    height: ListView.view.rowHeight
+                                    GridLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 18; anchors.rightMargin: 18
+                                        columns: packageRow.narrow ? 1 : 2
+                                        rowSpacing: 2; columnSpacing: 16
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 10
+                                            LineIcon { visible: !packageRow.narrow; name: "box"; ink: "#99c7fb" }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                id: pkgName
+                                                text: packageRow.pkg.name
+                                                textFormat: Text.PlainText
+                                                color: win.textLight; font.pixelSize: 14; font.weight: Font.Medium
+                                                elide: Text.ElideMiddle
+                                            }
+                                            Text {
+                                                text: packageRow.modelData.sourceId === "system" ? "Omarchy" : packageRow.modelData.sourceId === "mise" ? "Mise" : "Flatpak"
+                                                color: win.textSecondary; font.pixelSize: 11
+                                            }
+                                        }
+                                        RowLayout {
+                                            Layout.preferredWidth: packageRow.narrow ? -1 : Math.min(460, packageRow.width * 0.54)
+                                            Layout.fillWidth: packageRow.narrow
+                                            spacing: 14
+                                            Text {
+                                                Layout.fillWidth: true; Layout.preferredWidth: 150
+                                                horizontalAlignment: packageRow.narrow ? Text.AlignLeft : Text.AlignRight
+                                                id: oldVersion; text: packageRow.pkg.from; textFormat: Text.PlainText
+                                                font.pixelSize: 13; color: win.textSecondary; elide: Text.ElideMiddle
+                                            }
+                                            LineIcon { name: packageRow.pkg.from ? "arrow" : "download"; implicitWidth: 16; implicitHeight: 16 }
+                                            Text {
+                                                Layout.fillWidth: true; Layout.preferredWidth: 150
+                                                id: newVersion; text: packageRow.pkg.to || qsTr("Update available")
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: 13; font.weight: Font.DemiBold; color: "#80e3c2"; elide: Text.ElideMiddle
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        visible: packageRow.index > 0
+                                        anchors.left: parent.left; anchors.right: parent.right
+                                        anchors.leftMargin: 18; anchors.rightMargin: 18
+                                        height: 1; color: win.lineDark
+                                    }
+                                    HoverHandler { id: versionHover }
+                                    ToolTip.visible: versionHover.hovered && (pkgName.truncated || oldVersion.truncated || newVersion.truncated)
+                                    ToolTip.delay: 600
+                                    ToolTip.text: packageRow.pkg.name + "  " + packageRow.pkg.from + " → " + packageRow.pkg.to
+                                }
+                            }
+                        }
+
+                        // The system maintenance actions are never part of the cache selection.
+                        ColumnLayout {
+                            visible: win.cleanupPage
+                            Layout.fillWidth: true
+                            spacing: 14
+
                             BentoCard {
-                                Layout.fillWidth: true; implicitHeight: maintCol.implicitHeight + 28
+                                visible: win.userCaches.length === 0
+                                Layout.fillWidth: true
+                                implicitHeight: 136
                                 ColumnLayout {
-                                    id: maintCol; anchors.fill: parent; anchors.margins: 16; spacing: 10
-                                    Text { text: qsTr("Quick Maintenance"); color: win.textLight; font.pixelSize: 13; font.weight: Font.DemiBold }
+                                    anchors.centerIn: parent
+                                    width: parent.width - 36
+                                    spacing: 12
+                                    LineIcon {
+                                        Layout.alignment: Qt.AlignHCenter
+                                        name: backend.hasScanned && !backend.scanning ? "check" : "folder"
+                                        ink: win.emerald
+                                        implicitWidth: 30; implicitHeight: 30
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.Wrap
+                                        text: backend.scanning ? qsTr("Scanning caches...")
+                                            : backend.hasScanned ? qsTr("No user caches to clean.") : qsTr("Press Space or click Scan to check your caches.")
+                                        color: win.textLight
+                                        font.pixelSize: 14
+                                        font.weight: Font.Medium
+                                    }
+                                }
+                            }
+
+                            BentoCard {
+                                visible: win.userCaches.length > 0
+                                Layout.fillWidth: true
+                                implicitHeight: cleanupCol.implicitHeight + 10
+                                objectName: "cacheResults"
+                                ColumnLayout {
+                                    id: cleanupCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    spacing: 0
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: 18
+                                        Layout.rightMargin: 12
+                                        Layout.preferredHeight: win.width < 560 ? 42 : 54
+                                        spacing: 8
+                                        Text {
+                                            text: qsTr("User caches")
+                                            font.pixelSize: 16
+                                            font.weight: Font.DemiBold
+                                            color: win.textLight
+                                        }
+                                        DataChip { label: String(win.userCaches.length) }
+                                        Item { Layout.fillWidth: true }
+                                        PillButton {
+                                            objectName: "cachePaths"
+                                            caption: win.showCachePaths ? qsTr("Hide paths") : qsTr("Show paths")
+                                            onClicked: win.showCachePaths = !win.showCachePaths
+                                            fill: "transparent"; hoverFill: "#12ffffff"; ink: win.textSecondary
+                                        }
+                                    }
                                     Repeater {
-                                        model: [
-                                            { id: "pacman",  desc: qsTr("Trim pacman package cache"), cmd: "paccache -rk2 / pacman -Sc" },
-                                            { id: "journal", desc: qsTr("Vacuum systemd journal logs to 200 MB"), cmd: "journalctl --vacuum-size=200M" },
-                                            { id: "orphans", desc: qsTr("Remove unused orphan packages"), cmd: "pacman -Rns $(pacman -Qtdq)" }
-                                        ]
-                                        Rectangle {
-                                            required property var modelData
-                                            Layout.fillWidth: true; height: 48; radius: 12
-                                            color: win.cardInset; border.color: win.lineDark; border.width: 1
-                                            RowLayout {
-                                                anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 12; spacing: 10
-                                                ColumnLayout {
-                                                    Layout.fillWidth: true; spacing: 1
-                                                    Text { text: modelData.desc; color: win.textLight; font.pixelSize: 12; font.weight: Font.Medium; elide: Text.ElideRight; Layout.fillWidth: true }
-                                                    Text { text: modelData.cmd; color: win.textDim; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
+                                        model: win.userCaches.length
+                                        ColumnLayout {
+                                            required property int index
+                                            Layout.fillWidth: true
+                                            spacing: 0
+                                            Rectangle {
+                                                Layout.fillWidth: true
+                                                Layout.leftMargin: 16
+                                                Layout.rightMargin: 16
+                                                implicitHeight: 1
+                                                color: "#18ffffff"
+                                            }
+                                            CacheRow {
+                                                Layout.fillWidth: true
+                                                ui: win
+                                                entry: win.userCaches[parent.index] || ({ id: "", paths: [], sizeText: "", selected: false })
+                                                showPaths: win.showCachePaths
+                                                enabled: !win.cacheBusy
+                                                onClicked: backend.toggleCleanupItem(entry.id, !entry.selected)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            BentoCard {
+                                Layout.fillWidth: true
+                                implicitHeight: maintenance.implicitHeight + 20
+                                ColumnLayout {
+                                    id: maintenance
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 10
+                                    spacing: 8
+                                    AbstractButton {
+                                        id: maintenanceSwitch
+                                        objectName: "systemMaintenance"
+                                        Layout.fillWidth: true
+                                        hoverEnabled: true
+                                        padding: 9
+                                        text: qsTr("System maintenance")
+                                        onClicked: win.showMaintenance = !win.showMaintenance
+                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                        background: Rectangle { radius: 12; color: maintenanceSwitch.hovered || maintenanceSwitch.visualFocus ? "#12ffffff" : "transparent" }
+                                        contentItem: RowLayout {
+                                            spacing: 12
+                                            LineIcon { name: "lock"; ink: win.textSecondary }
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 4
+                                                Text { text: qsTr("System maintenance"); color: win.textLight; font.pixelSize: 14; font.weight: Font.DemiBold }
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: qsTr("Requires administrator access. Excluded from cache cleanup.")
+                                                    color: win.textSecondary
+                                                    font.pixelSize: 12
+                                                    wrapMode: Text.Wrap
                                                 }
-                                                GhostActionBtn {
-                                                    caption: qsTr("Run")
-                                                    onClicked: {
-                                                        win.pendingMaintId = modelData.id
-                                                        win.pendingMaintLabel = modelData.desc
-                                                        maintConfirmDialog.open()
-                                                    }
+                                            }
+                                            LineIcon {
+                                                name: "down"
+                                                rotation: win.showMaintenance ? 180 : 0
+                                                Behavior on rotation { NumberAnimation { duration: 150 } }
+                                            }
+                                        }
+                                    }
+                                    Repeater {
+                                        model: win.showMaintenance ? ["pacman", "journal", "orphans"] : []
+                                        RowLayout {
+                                            id: maintenanceRow
+                                            required property string modelData
+                                            readonly property string label: modelData === "orphans" ? qsTr("Orphan Packages") : win.itemTitles[modelData]
+                                            readonly property var measured: backend.cleanupItems.find(item => item.id === modelData)
+                                            Layout.fillWidth: true
+                                            Layout.margins: 8
+                                            spacing: 12
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 4
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: maintenanceRow.label + (maintenanceRow.measured ? "  ·  " + maintenanceRow.measured.sizeText : "")
+                                                    color: win.textLight; font.pixelSize: 13; font.weight: Font.DemiBold; wrapMode: Text.Wrap
+                                                }
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: win.maintenanceEffects[maintenanceRow.modelData]
+                                                    wrapMode: Text.Wrap; color: win.textSecondary; font.pixelSize: 12
+                                                }
+                                            }
+                                            PillButton {
+                                                enabled: !win.cacheBusy
+                                                caption: qsTr("Review")
+                                                fill: win.cardDarkRaised; hoverFill: "#41444e"; ink: win.textLight
+                                                onClicked: {
+                                                    win.pendingMaintId = maintenanceRow.modelData
+                                                    win.pendingMaintLabel = maintenanceRow.label
+                                                    maintConfirmDialog.open()
                                                 }
                                             }
                                         }
@@ -2307,15 +2678,16 @@ ApplicationWindow {
                                         Rectangle {
                                             id: privRow; required property var modelData; required property int index
                                             readonly property string displayName: win.itemTitles[modelData.id] || modelData.name
-                                            Layout.fillWidth: true; implicitHeight: 58
+                                            Layout.fillWidth: true; implicitHeight: Math.max(68, privInfo.implicitHeight + 22)
                                             color: privRowMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.03) : "transparent"
                                             MouseArea { id: privRowMouse; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
                                             RowLayout {
                                                 anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; spacing: 10
                                                 ColumnLayout {
-                                                    Layout.fillWidth: true; spacing: 2
+                                                    id: privInfo
+                                                    Layout.fillWidth: true; spacing: 3
                                                     Text { text: privRow.displayName; color: win.textLight; font.pixelSize: 13; font.weight: Font.Medium; elide: Text.ElideRight; Layout.fillWidth: true }
-                                                    Text { text: privRow.modelData.description; color: win.textDim; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                    Text { text: win.privacyEffects[privRow.modelData.id] || privRow.modelData.description; color: privRow.modelData.id === "trash" ? "#ffc17c" : win.textSecondary; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true }
                                                 }
                                                 DataChip {
                                                     label: privRow.modelData.sizeText
@@ -2345,7 +2717,7 @@ ApplicationWindow {
                                         Text { text: qsTr("Privacy Protection"); color: win.textLight; font.pixelSize: 13; font.weight: Font.DemiBold }
                                         Text { text: qsTr("Local traces stay on your machine. Shell history is read-only for safety."); color: win.textDim; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                                     }
-                                    GhostActionBtn { caption: qsTr("Clear"); onClicked: backend.clearClipboard() }
+                                    GhostActionBtn { caption: qsTr("Clear"); onClicked: win.reviewClipboard() }
                                 }
                             }
                         }
@@ -2460,22 +2832,82 @@ ApplicationWindow {
                     }
                 }
             }
+
+            BentoCard {
+                id: cleanupBar
+                visible: win.cleanupPage && win.userCaches.length > 0
+                Layout.fillWidth: true
+                Layout.leftMargin: win.compactMode ? 14 : 26
+                Layout.rightMargin: Layout.leftMargin
+                Layout.bottomMargin: 16
+                implicitHeight: footerGrid.implicitHeight + 24
+                objectName: "cleanupBar"
+                GridLayout {
+                    id: footerGrid
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.margins: win.width < 560 ? 12 : 16
+                    readonly property bool tight: width < 525
+                    columns: 2
+                    columnSpacing: 8
+                    GridLayout {
+                        columns: footerGrid.tight ? 1 : 4
+                        rowSpacing: 0
+                        columnSpacing: 10
+                        Layout.fillWidth: true
+                        LineIcon {
+                            visible: !footerGrid.tight
+                            name: win.recommendsOnly ? "shield" : win.chosenCaches.length ? "alert" : "folder"
+                            ink: win.recommendsOnly ? win.emerald : win.chosenCaches.length ? win.amber : win.textSecondary
+                        }
+                        Text {
+                            text: qsTr("%1 selected").arg(win.chosenCaches.length)
+                            font.pixelSize: 13; color: win.textSecondary
+                        }
+                        Rectangle { visible: !footerGrid.tight; implicitWidth: 1; implicitHeight: 15; color: win.lineStrong }
+                        Text {
+                            text: win.chosenSize
+                            color: win.textLight; font.pixelSize: footerGrid.tight ? 15 : 18; font.weight: Font.DemiBold
+                        }
+                    }
+                    RowLayout {
+                        Layout.alignment: Qt.AlignRight
+                        spacing: 10
+                        PillButton {
+                            objectName: "cacheRecommend"
+                            enabled: !win.cacheBusy && (win.chosenCaches.length > 0 || win.hasPreviews)
+                            caption: !win.hasPreviews || win.recommendsOnly ? qsTr("Deselect all") : qsTr("Low impact only")
+                            fill: "transparent"; hoverFill: "#16ffffff"; ink: win.textSecondary; strokeColor: win.lineDark
+                            onClicked: backend.selectLowImpactOnly(win.hasPreviews && !win.recommendsOnly)
+                        }
+                        PillButton {
+                            objectName: "cacheReview"
+                            enabled: !win.cacheBusy && win.chosenCaches.length > 0
+                            caption: backend.cleaning ? qsTr("Cleaning...") : qsTr("Review cleanup")
+                            fill: win.recommendsOnly ? "#75e7bc" : win.titanium
+                            hoverFill: win.recommendsOnly ? "#9af7d4" : win.titaniumHover
+                            onClicked: cleanConfirmDialog.open()
+                        }
+                    }
+                }
+            }
         }
 
         // Floating toast pill
         Rectangle {
-            visible: backend.statusText.length > 0
+            visible: backend.statusText.length > 0 && (!win.cleanupPage || backend.statusIsError)
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
-            anchors.bottomMargin: 22
+            anchors.bottomMargin: cleanupBar.visible ? cleanupBar.height + 34 : 22
             implicitWidth: Math.min(parent.width - 36, toastLabel.implicitWidth + 36)
-            implicitHeight: 36
+            implicitHeight: Math.max(36, toastLabel.implicitHeight + 18)
             radius: 18
-            color: backend.statusIsError ? win.rose : win.titanium
+            color: backend.statusIsError ? "#692a35" : win.titanium
             Text {
-                id: toastLabel; anchors.centerIn: parent; text: backend.statusText
+                id: toastLabel; anchors.centerIn: parent; width: parent.width - 32; horizontalAlignment: Text.AlignHCenter; text: backend.statusText
                 color: backend.statusIsError ? "#ffffff" : win.textDark
-                font.pixelSize: 12; font.weight: Font.Medium; elide: Text.ElideRight
+                font.pixelSize: 12; font.weight: Font.Medium; wrapMode: Text.Wrap
             }
         }
     }
@@ -2487,6 +2919,7 @@ ApplicationWindow {
         implicitWidth: Math.min(424, win.width - 32)
         standardButtons: Dialog.Cancel | Dialog.Ok
         required property string message
+        property string actionLabel: qsTr("OK")
         contentItem: Text {
             text: confirmation.message
             textFormat: Text.PlainText
@@ -2496,15 +2929,113 @@ ApplicationWindow {
         }
         onAboutToShow: {
             standardButton(Dialog.Cancel).text = qsTr("Cancel")
-            standardButton(Dialog.Ok).text = qsTr("OK")
+            standardButton(Dialog.Ok).text = actionLabel
         }
     }
-    ConfirmationDialog {
+    Popup {
         id: cleanConfirmDialog
-        title: qsTr("Clean Selected Caches")
-        message: qsTr("Remove %1 of selected user cache files?").arg(backend.formatSize(backend.selectedReclaimableBytes))
-        onAccepted: backend.cleanSelected()
+        objectName: "cleanupReview"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        padding: win.width < 560 ? 16 : 24
+        width: Math.min(640, win.width - 32)
+        height: Math.min(win.height - 36, reviewLayout.implicitHeight + topPadding + bottomPadding)
+        Overlay.modal: ModalBackdrop {}
+        background: BentoCard { glassBackdrop: false; radius: 22; border.color: win.lineStrong }
+        onAboutToShow: {
+            riskConsent.checked = false
+            reviewScroll.contentItem.contentY = 0
+            backend.setReviewingCleanup(true)
+        }
+        onClosed: backend.setReviewingCleanup(false)
+        onOpened: reviewBack.forceActiveFocus()
+        contentItem: ColumnLayout {
+            id: reviewLayout
+            spacing: 16
+            RowLayout {
+                Layout.fillWidth: true
+                Text {
+                    Layout.fillWidth: true
+                    text: qsTr("Review cleanup")
+                    color: win.textLight; font.pixelSize: 21; font.weight: Font.DemiBold
+                    wrapMode: Text.Wrap
+                }
+                Text { text: win.chosenSize; font.pixelSize: 21; font.weight: Font.DemiBold; color: win.textLight }
+            }
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("Only the items below will be permanently removed. They will not go to Trash.")
+                wrapMode: Text.Wrap; color: "#ffd297"; font.pixelSize: 13
+            }
+            ScrollView {
+                id: reviewScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.minimumHeight: 60
+                Layout.preferredHeight: reviewItems.implicitHeight
+                contentWidth: availableWidth
+                clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                background: Rectangle { radius: 14; color: "#42000000" }
+                ColumnLayout {
+                    id: reviewItems
+                    width: reviewScroll.availableWidth
+                    spacing: 0
+                    Repeater {
+                        model: win.chosenCaches
+                        CacheRow {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            ui: win
+                            entry: modelData
+                            review: true
+                        }
+                    }
+                }
+            }
+            CheckBox {
+                id: riskConsent
+                objectName: "riskConsent"
+                visible: win.keepSelected
+                Layout.fillWidth: true
+                text: qsTr("I also want to delete the items marked “Keep if unsure”.")
+                Material.accent: win.amber
+                contentItem: Text {
+                    leftPadding: riskConsent.indicator.width + 8
+                    text: riskConsent.text
+                    verticalAlignment: Text.AlignVCenter
+                    wrapMode: Text.Wrap
+                    font.pixelSize: 13
+                    color: "#ffd297"
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                PillButton {
+                    id: reviewBack
+                    objectName: "cleanupBack"
+                    caption: qsTr("Go back")
+                    fill: "transparent"; hoverFill: "#16ffffff"; ink: win.textLight; strokeColor: win.lineStrong
+                    onClicked: cleanConfirmDialog.close()
+                }
+                Item { Layout.fillWidth: true }
+                PillButton {
+                    objectName: "confirmCleanup"
+                    caption: qsTr("Delete permanently")
+                    fill: "#ff98a5"; hoverFill: "#ffadb6"
+                    enabled: !win.cacheBusy && win.chosenCaches.length > 0 && (!win.keepSelected || riskConsent.checked)
+                    onClicked: {
+                        cleanConfirmDialog.close()
+                        backend.setReviewingCleanup(false)
+                        backend.cleanSelected(riskConsent.checked)
+                    }
+                }
+            }
+        }
     }
+
     ConfirmationDialog {
         id: trashConfirmDialog
         title: qsTr("Move to Trash")
@@ -2520,9 +3051,11 @@ ApplicationWindow {
     ConfirmationDialog {
         id: privacyConfirmDialog
         title: qsTr("Clean Privacy Trace")
-        message: qsTr("Clean \"%1\"?").arg(win.pendingPrivacyName)
+        message: qsTr("Clean \"%1\"?").arg(win.pendingPrivacyName) + "\n\n" + (win.privacyEffects[win.pendingPrivacyId] || "")
+        actionLabel: win.pendingPrivacyId === "trash" ? qsTr("Delete permanently") : qsTr("Clear")
         onAccepted: {
-            if (win.pendingPrivacyId.length > 0) backend.cleanPrivacyItem(win.pendingPrivacyId)
+            if (win.pendingPrivacyId === "clipboard") backend.clearClipboard()
+            else if (win.pendingPrivacyId.length > 0) backend.cleanPrivacyItem(win.pendingPrivacyId)
             win.pendingPrivacyId = ""; win.pendingPrivacyName = ""
         }
     }
@@ -2538,7 +3071,9 @@ ApplicationWindow {
     ConfirmationDialog {
         id: maintConfirmDialog
         title: qsTr("Run Maintenance")
+        actionLabel: qsTr("Run")
         message: qsTr("Run \"%1\" with administrator privileges?").arg(win.pendingMaintLabel)
+                 + "\n\n" + (win.maintenanceEffects[win.pendingMaintId] || "")
         onAccepted: {
             if (win.pendingMaintId.length > 0) backend.runMaintenance(win.pendingMaintId, win.pendingMaintLabel)
             win.pendingMaintId = ""; win.pendingMaintLabel = ""
@@ -2552,13 +3087,6 @@ ApplicationWindow {
             if (win.pendingUninstallPkg.length > 0) backend.uninstallPackage(win.pendingUninstallPkg)
             win.pendingUninstallPkg = ""
         }
-    }
-
-    FileDialog {
-        id: wallpaperDialog
-        title: qsTr("Choose Background Wallpaper")
-        nameFilters: [qsTr("Images") + " (*.png *.jpg *.jpeg *.webp)"]
-        onAccepted: backend.pickWallpaper(selectedFile.toString())
     }
 
     // Created by the overlay only while a modal is open. Capture the page
@@ -2584,14 +3112,13 @@ ApplicationWindow {
         }
         Rectangle {
             anchors.fill: parent
-            color: Qt.rgba(0.012, 0.018, 0.038, backdrop.accelerated ? 0.58 : 0.83)
+            color: Qt.alpha("#0b0c0e", backdrop.accelerated ? 0.58 : 0.96)
         }
     }
 
     Popup {
         id: settingsPopup
         objectName: "settings"
-        onAboutToShow: backend.refreshWallpaperPresets()
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
@@ -2600,15 +3127,7 @@ ApplicationWindow {
         height: Math.min(win.height - 32, settingsColumn.implicitHeight + topPadding + bottomPadding)
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         Overlay.modal: ModalBackdrop { objectName: "settingsBackdrop" }
-        background: Rectangle {
-            radius: 20
-            border.color: "#44ffffff"
-            gradient: Gradient {
-                GradientStop { position: 0; color: "#262930" }
-                GradientStop { position: 0.45; color: "#1c1e25" }
-                GradientStop { position: 1; color: "#16181e" }
-            }
-        }
+        background: BentoCard { glassBackdrop: false; border.color: win.lineStrong }
         contentItem: ScrollView {
             id: settingsScroll
             contentWidth: availableWidth
@@ -2646,118 +3165,80 @@ ApplicationWindow {
                     }
                 }
 
-                // 1. Background Wallpaper section
-                ColumnLayout {
-                    Layout.fillWidth: true; spacing: 8
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Text { text: qsTr("Background Wallpaper"); color: win.textLight; font.pixelSize: 13; font.weight: Font.Medium; Layout.fillWidth: true }
-                        GhostActionBtn { caption: qsTr("Choose Image..."); onClicked: wallpaperDialog.open() }
-                    }
-
-                    GridLayout {
-                        Layout.fillWidth: true
-                        columns: 4
-                        columnSpacing: 8
-                        rowSpacing: 8
-                        Repeater {
-                            model: settingsPopup.visible ? backend.wallpaperPresets : []
-                            Rectangle {
-                                id: wpTile
-                                required property var modelData
-                                readonly property bool selected: backend.wallpaperPath === modelData.path
-                                readonly property bool accelerated: GraphicsInfo.api !== GraphicsInfo.Software
-                                Layout.fillWidth: true
-                                implicitHeight: 62
-                                radius: accelerated ? 9 : 0
-                                clip: true
-                                color: win.cardInset
-                                Image {
-                                    id: thumbnail
-                                    anchors.fill: parent
-                                    visible: !wpTile.accelerated
-                                    source: wpTile.modelData.url
-                                    fillMode: Image.PreserveAspectCrop
-                                    asynchronous: true
-                                    sourceSize.width: 240
-                                }
-                                ShaderEffect {
-                                    anchors.fill: parent
-                                    visible: wpTile.accelerated && thumbnail.status === Image.Ready
-                                    property var source: thumbnail
-                                    property size tileSize: Qt.size(width, height)
-                                    property size sourceDimensions: Qt.size(thumbnail.implicitWidth, thumbnail.implicitHeight)
-                                    fragmentShader: "qrc:/thumbnail.frag.qsb"
-                                }
-                                Rectangle {
-                                    anchors.fill: parent
-                                    radius: wpTile.radius
-                                    color: "transparent"
-                                    border.color: wpTile.selected ? win.titanium : (wpMouse.containsMouse ? "#b0ffffff" : win.lineDark)
-                                    border.width: wpTile.selected ? 2 : 1
-                                }
-                                Rectangle {
-                                    anchors.right: parent.right
-                                    anchors.top: parent.top
-                                    anchors.margins: 5
-                                    visible: wpTile.selected
-                                    width: 16; height: 16; radius: 8
-                                    color: win.titanium
-                                    Text { anchors.centerIn: parent; text: "✓"; color: win.textDark; font.pixelSize: 11; font.weight: Font.Bold }
-                                }
-                                Rectangle {
-                                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                                    anchors.margins: 2
-                                    height: 18
-                                    color: wpTile.accelerated ? "transparent" : "#c0000000"
-                                    Text {
-                                        anchors.centerIn: parent; width: parent.width - 8
-                                        text: wpTile.modelData.system ? qsTr("System Wallpaper") : wpTile.modelData.name; color: win.textLight
-                                        font.pixelSize: 10; font.weight: Font.Medium
-                                        elide: Text.ElideRight; horizontalAlignment: Text.AlignHCenter
-                                    }
-                                }
-                                MouseArea {
-                                    id: wpMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: backend.pickWallpaper(wpTile.modelData.path)
-                                }
+                // The modal blurs the page, so preview the texture here at its real scale.
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 20
+                    Graphite {
+                        id: preview
+                        objectName: "grainPreview"
+                        Layout.preferredWidth: Math.min(144, settingsColumn.width * .30)
+                        Layout.fillHeight: true
+                        radius: 18
+                        border.color: win.lineDark
+                        // Clip just this small sample, including on software renderers.
+                        // Slider changes only adjust opacity, never repaint the canvas.
+                        Canvas {
+                            anchors.fill: parent
+                            anchors.margins: 1
+                            opacity: win.grainOpacity
+                            Component.onCompleted: loadImage(win.grainTile)
+                            onImageLoaded: requestPaint()
+                            onPaint: {
+                                if (!isImageLoaded(win.grainTile)) return
+                                const ctx = getContext("2d")
+                                ctx.reset()
+                                ctx.roundedRect(0, 0, width, height, preview.radius - 1, preview.radius - 1)
+                                ctx.clip()
+                                ctx.drawImage(win.grainTile, 0, 0)
                             }
+                        }
+                        BentoCard {
+                            anchors.centerIn: parent
+                            width: parent.width - 32
+                            height: Math.min(width, 86)
+                            radius: 15
+                            glassBackdrop: false
+                            Image {
+                                anchors.centerIn: parent
+                                source: "qrc:/sweep.svg"
+                                width: 32; height: 32
+                                mipmap: true
+                            }
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text { id: grainLabel; text: qsTr("Grain strength"); color: win.textLight; font.pixelSize: 13; Layout.fillWidth: true }
+                            Text { text: Math.round(backend.grainStrength * 100) + "%"; color: win.textSecondary; font.pixelSize: 12 }
+                        }
+                        Slider {
+                            objectName: "grainSlider"
+                            Accessible.name: grainLabel.text
+                            Layout.fillWidth: true
+                            from: 0; to: 1; stepSize: 0.01
+                            value: backend.grainStrength
+                            onMoved: backend.grainStrength = value
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text { id: glassLabel; text: qsTr("Glass Opacity"); color: win.textLight; font.pixelSize: 13; Layout.fillWidth: true }
+                            Text { text: Math.round(backend.glassOpacity * 100) + "%"; color: win.textSecondary; font.pixelSize: 12 }
+                        }
+                        Slider {
+                            objectName: "glassSlider"
+                            Accessible.name: glassLabel.text
+                            Layout.fillWidth: true
+                            from: 0.28; to: 0.85; stepSize: 0.01
+                            value: backend.glassOpacity
+                            onMoved: backend.glassOpacity = value
                         }
                     }
                 }
 
-                // 2. Frosted Glass & Background Dim sliders
-                ColumnLayout {
-                    Layout.fillWidth: true; spacing: 8
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Text { text: qsTr("Glass Opacity"); color: win.textLight; font.pixelSize: 13; Layout.fillWidth: true }
-                        Text { text: Math.round(backend.glassOpacity * 100) + "%"; color: win.textLight; font.pixelSize: 12; font.weight: Font.Medium }
-                    }
-                    Slider {
-                        Layout.fillWidth: true
-                        from: 0.28; to: 0.85; stepSize: 0.02
-                        value: backend.glassOpacity
-                        onMoved: backend.glassOpacity = value
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Text { text: qsTr("Background Dim"); color: win.textLight; font.pixelSize: 13; Layout.fillWidth: true }
-                        Text { text: Math.round(backend.bgDim * 100) + "%"; color: win.textLight; font.pixelSize: 12; font.weight: Font.Medium }
-                    }
-                    Slider {
-                        Layout.fillWidth: true
-                        from: 0.10; to: 0.78; stepSize: 0.02
-                        value: backend.bgDim
-                        onMoved: backend.bgDim = value
-                    }
-                }
-
-                // 3. Scan & Live Refresh Frequency
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 10
                     GridLayout {
@@ -2791,8 +3272,8 @@ ApplicationWindow {
     Popup {
         id: helpPopup; objectName: "help"; anchors.centerIn: Overlay.overlay; modal: true; focus: true; padding: 22
         width: Math.min(370, win.width - 36); closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        Overlay.modal: Rectangle { color: Qt.rgba(4/255, 5/255, 8/255, 0.62) }
-        background: BentoCard { glassBackdrop: false; glassFill: Qt.rgba(22/255, 24/255, 30/255, 0.94) }
+        Overlay.modal: ModalBackdrop {}
+        background: BentoCard { glassBackdrop: false; border.color: win.lineStrong }
         contentItem: ColumnLayout {
             LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
             LayoutMirroring.childrenInherit: true
@@ -2800,9 +3281,9 @@ ApplicationWindow {
             Text { text: qsTr("Keyboard Shortcuts"); color: win.textLight; font.pixelSize: 15; font.weight: Font.DemiBold }
             Repeater {
                 model: [
-                    { k: "Space", v: qsTr("Start scan") },
+                    { k: "Space", v: qsTr("Start scan or check for updates") },
                     { k: "J / K", v: qsTr("Next / previous section") },
-                    { k: "R / Ctrl+R", v: qsTr("Refresh system health") },
+                    { k: "R / Ctrl+R", v: qsTr("Refresh health or check for updates") },
                     { k: "?", v: qsTr("Show or hide the shortcuts") },
                     { k: "Q", v: qsTr("Quit") }
                 ]
