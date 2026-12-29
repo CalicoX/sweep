@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QFileSystemWatcher>
+#include <QFont>
 #include <QHash>
 #include <QLocalSocket>
 #include <QObject>
@@ -40,6 +41,7 @@ public:
         bool light = false;
     };
     static Palette readThemeColors(const QString &path);
+    static QFont interfaceFont();
 
 signals:
     void changed();

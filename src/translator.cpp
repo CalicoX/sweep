@@ -113,6 +113,13 @@ QString Translator::translate(const char *, const char *sourceText, const char *
     return {};
 }
 
+void Translator::setLanguageOverride(const QString &language) {
+    if (m_override == language || (!language.isEmpty() && language != "en" && language != "zh-CN"))
+        return;
+    m_override = language;
+    reload();
+}
+
 void Translator::reload() {
     const auto paths = m_watcher.files() + m_watcher.directories();
     if (!paths.isEmpty())
@@ -121,15 +128,17 @@ void Translator::reload() {
     // omarchy-language replaces the file, which drops it from the watch, and a
     // first pick creates it, and maybe its directory; watch the nearest
     // existing directory too and re-arm every time.
-    QString directory = QFileInfo(m_languageFile).absolutePath();
-    while (!QFileInfo::exists(directory) && directory != "/")
-        directory = QFileInfo(directory).absolutePath();
-    m_watcher.addPath(directory);
-    if (QFileInfo::exists(m_languageFile))
-        m_watcher.addPath(m_languageFile);
+    if (m_override.isEmpty()) {
+        QString directory = QFileInfo(m_languageFile).absolutePath();
+        while (!QFileInfo::exists(directory) && directory != "/")
+            directory = QFileInfo(directory).absolutePath();
+        m_watcher.addPath(directory);
+        if (QFileInfo::exists(m_languageFile))
+            m_watcher.addPath(m_languageFile);
+    }
 
     // Catalogs are compiled in, so only a different language needs a reload.
-    const QString language = readLanguage(m_languageFile);
+    const QString language = m_override.isEmpty() ? readLanguage(m_languageFile) : m_override;
     if (language == this->language())
         return;
 

@@ -1,19 +1,25 @@
 #include <QDir>
 #include <QFile>
+#include <QFontDatabase>
+#include <QFontInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QRawFont>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <memory>
 
 #include "backend.h"
+#include "sceneitem.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -167,7 +173,11 @@ class SweepTests : public QObject {
     Q_OBJECT
 
 private slots:
-    void initTestCase() { QQuickStyle::setStyle("Material"); }
+    void initTestCase() {
+        QQuickStyle::setStyle("Material");
+        QGuiApplication::setFont(Theme::interfaceFont());
+        qmlRegisterType<SceneItem>("Sweep.Graphics", 1, 0, "SceneView");
+    }
 
     void formatBytesHandlesUnits() {
         QCOMPARE(Backend::formatBytes(0), QString("0 B"));
@@ -379,6 +389,63 @@ private slots:
         QTRY_COMPARE(translator.translate("Main", "Save"), QString("Gem"));
     }
 
+    void languageOverridePersistsAndRejoinsSystem() {
+        QTemporaryDir home;
+        const auto file = home.filePath("language");
+        QVERIFY(write(file, "zh-CN"));
+        Translator translator(file);
+        QCOMPARE(translator.language(), QString("zh-CN"));
+        {
+            Backend prefs(home.path());
+            connect(&prefs, &Backend::uiLanguageChanged, &translator, &Translator::setLanguageOverride);
+            prefs.setUiLanguage("en");
+            QCOMPARE(translator.language(), QString("en"));
+            prefs.setUiLanguage("fr");
+            QCOMPARE(prefs.uiLanguage(), QString("en"));
+            prefs.setGlassOpacity(.61);
+        }
+        Backend restored(home.path());
+        QCOMPARE(restored.uiLanguage(), QString("en"));
+        QCOMPARE(restored.glassOpacity(), .61);
+        QCOMPARE(Translator::readLanguage(file), QString("zh-CN"));
+        connect(&restored, &Backend::uiLanguageChanged, &translator, &Translator::setLanguageOverride);
+        QVERIFY(write(file, "da"));
+        QTest::qWait(150);
+        QCOMPARE(translator.language(), QString("en"));
+        restored.setUiLanguage({});
+        QCOMPARE(translator.language(), QString("da"));
+        QVERIFY(write(file, "zh-CN"));
+        QTRY_COMPARE(translator.language(), QString("zh-CN"));
+        QVERIFY(Backend(home.path()).uiLanguage().isEmpty());
+    }
+
+    void wallpaperPreviewsSurviveUnrelatedSettings() {
+        QTemporaryDir home;
+        const auto folder = home.filePath(".local/state/omarchy/current/theme/backgrounds");
+        QVERIFY(QDir().mkpath(folder));
+        QImage preview(240, 135, QImage::Format_RGB32);
+        preview.fill(Qt::blue);
+        QVERIFY(preview.save(folder + "/first.png"));
+        Backend backend(home.path());
+        QSignalSpy presets(&backend, &Backend::wallpaperPresetsChanged);
+        QSignalSpy wallpaper(&backend, &Backend::wallpaperChanged);
+        backend.refreshWallpaperPresets();
+        QCOMPARE(backend.wallpaperPresets().size(), 1);
+        backend.setGlassOpacity(.77);
+        backend.setBgDim(.41);
+        backend.setUiLanguage("en");
+        backend.refreshWallpaperPresets();
+        QCOMPARE(presets.count(), 1);
+        QCOMPARE(wallpaper.count(), 1);
+        QVERIFY(preview.save(folder + "/second.png"));
+        backend.refreshWallpaperPresets();
+        QCOMPARE(presets.count(), 2);
+        QCOMPARE(wallpaper.count(), 1);
+        backend.pickWallpaper(folder + "/second.png");
+        QCOMPARE(presets.count(), 2);
+        QCOMPARE(wallpaper.count(), 2);
+    }
+
     void translatorPicksPluralForms() {
         QTemporaryDir dir;
         QVERIFY(write(dir.path() + "/language", "ru\n"));
@@ -465,15 +532,75 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
+    void sceneAssetsAndModes() {
+        QVERIFY(QFile(":/scene.bin").size() > 0);
+        QVERIFY(QFile(":/frost.frag.qsb").size() > 0);
+        QVERIFY(QFile(":/modal.frag.qsb").size() > 0);
+        QVERIFY(QFile(":/thumbnail.frag.qsb").size() > 0);
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl("qrc:/ThreeScene.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QQuickWindow window;
+        window.resize(510, 194);
+        std::unique_ptr<QQuickItem> stage(qobject_cast<QQuickItem *>(component.create()));
+        QVERIFY(stage);
+        stage->setParentItem(window.contentItem());
+        stage->setSize(window.size());
+        stage->setProperty("paused", true);
+        auto *view = item(stage.get(), "sceneView");
+        QVERIFY(view);
+        const QVariantMap sample{
+            {"title", "Test"}, {"subtitle", "Sample"}, {"memPct", 61}, {"diskPct", 40},
+            {"healthScore", 87}, {"load1", 1.25}, {"totalCount", 12}, {"enabledCount", 8},
+            {"totalBytes", 536870912}, {"selectedBytes", 268435456}, {"groupCount", 4},
+            {"savingsBytes", 12345678}, {"thresholdMb", 50}, {"traceCount", 3}, {"cleanableCount", 2},
+            {"files", QVariantList{QVariantMap{{"sizeBytes", 123456}}, QVariantMap{{"sizeBytes", 23456}}}},
+            {"apps", QVariantList{QVariantMap{{"residueCount", 1}}}}, {"residueTotal", 1}};
+        stage->setProperty("payload", sample);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        // Offscreen CI may select the software scene graph during expose.
+        if (window.rendererInterface()->graphicsApi() != QSGRendererInterface::OpenGL)
+            return;
+        QImage previous;
+        for (const auto &mode : {"overview", "cleanup", "duplicates", "files", "apps", "startup", "privacy", "health", "overview"}) {
+            stage->setProperty("sceneMode", QString(mode));
+            QTRY_COMPARE(view->property("mode").toString(), QString(mode));
+            const QImage image = window.grabWindow();
+            QVERIFY(!image.isNull());
+            QVERIFY(!view->property("failed").toBool());
+            QCOMPARE(view->property("frameInterval").toInt(), 0);
+            // Inspect the model area alone, so a HUD update can't hide a blank canvas.
+            const auto center = image.copy(image.width()/3, 0, image.width()/3, image.height());
+            QVERIFY(center != previous);
+            previous = center;
+            int lit = 0;
+            for (int y = 0; y < center.height(); y += 3)
+                for (int x = 0; x < center.width(); x += 3)
+                    if (qGray(center.pixel(x,y)) > 45) ++lit;
+            QVERIFY2(lit > 200, mode);
+        }
+        stage->setProperty("paused", false);
+        QTest::mouseMove(&window, QPoint(190, 85));
+        QTRY_VERIFY(view->property("frameInterval").toInt() > 0);
+        QTest::mousePress(&window, Qt::LeftButton, {}, QPoint(190, 85));
+        QTest::mouseMove(&window, QPoint(240, 125));
+        QTRY_VERIFY(stage->property("turn").toReal() > .15);
+        QTest::mouseRelease(&window, Qt::LeftButton, {}, QPoint(240, 125));
+        QTRY_VERIFY(qAbs(stage->property("turn").toReal()) < .01);
+    }
+
     void windowLoadsAndAnswersTheKeyboard() {
         // A temp language and theme, so the test never depends on the desktop's.
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
-        Backend backend;
+        Backend backend(dir.path());
+        connect(&backend, &Backend::uiLanguageChanged, &translator, &Translator::setLanguageOverride);
 
         QQmlApplicationEngine engine;
+        connect(&translator, &Translator::changed, &engine, &QQmlApplicationEngine::retranslate);
         QStringList warnings;
         connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
             for (const auto &error : errors)
@@ -497,12 +624,92 @@ private slots:
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  QColor("#111419"));
 
-        // Responsive compact mode shows the menu button below 720px width.
+        auto *sidebar = item(window->contentItem(), "sidebar");
+        auto *cleanup = item(window->contentItem(), "nav-cleanup");
+        QVERIFY(sidebar && cleanup && sidebar->isVisible());
+        auto click = [window](QQuickItem *target) {
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              target->mapToScene(target->boundingRect().center()).toPoint());
+        };
+        click(cleanup);
+        QTRY_COMPARE(window->property("currentPage").toString(), QString("cleanup"));
+        QTest::keyClick(window, Qt::Key_K);
+        QTRY_COMPARE(window->property("currentPage").toString(), QString("overview"));
+
+        // On narrow windows the same navigation opens over the content.
         window->resize(500, 620);
         QTRY_VERIFY(window->property("compactMode").toBool());
         auto *menuBtn = item(window->contentItem(), "menuButton");
         QVERIFY(menuBtn);
         QVERIFY(menuBtn->isVisible());
+        QVERIFY(!sidebar->isVisible());
+        QTRY_VERIFY(menuBtn->width() > 0);
+        click(menuBtn);
+        QTRY_VERIFY(sidebar->isVisible());
+        click(cleanup);
+        QTRY_COMPARE(window->property("currentPage").toString(), QString("cleanup"));
+        QTRY_VERIFY(!sidebar->isVisible());
+
+        auto *settings = window->findChild<QObject *>("settings");
+        QVERIFY(settings);
+        const auto backgrounds = dir.filePath(".local/state/omarchy/current/theme/backgrounds");
+        QVERIFY(QDir().mkpath(backgrounds));
+        QImage tile(240, 135, QImage::Format_RGB32);
+        tile.fill(Qt::blue);
+        for (int i = 0; i < 12; ++i)
+            QVERIFY(tile.save(backgrounds + QString("/background-%1.png").arg(i)));
+        window->resize(420, 520);
+        QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settings->property("opened").toBool());
+        QCOMPARE(backend.wallpaperPresets().size(), 12);
+        auto *backdrop = item(window->contentItem(), "settingsBackdrop");
+        QVERIFY(backdrop && backdrop->isVisible());
+        QCOMPARE(backdrop->size(), QSizeF(window->size()));
+        QVERIFY(window->property("monitorPage").toString().isEmpty());
+        if (auto *scene = item(window->contentItem(), "sceneView"))
+            QTRY_COMPARE(scene->property("frameInterval").toInt(), 0);
+        auto *label = item(window->contentItem(), "languageLabel");
+        auto *chinese = item(window->contentItem(), "languageChoice-1");
+        QVERIFY(label && chinese);
+        const auto family = label->property("font").value<QFont>().family();
+        click(chinese);
+        QTRY_COMPARE(label->property("text").toString(), QString("界面语言"));
+        QCOMPARE(backend.uiLanguage(), QString("zh-CN"));
+        QCOMPARE(window->property("currentPage").toString(), QString("cleanup"));
+        auto *english = item(window->contentItem(), "languageChoice-2");
+        QVERIFY(english);
+        click(english);
+        QTRY_COMPARE(label->property("text").toString(), QString("Language"));
+        QCOMPARE(backend.uiLanguage(), QString("en"));
+        const auto englishFont = label->property("font").value<QFont>();
+        QCOMPARE(englishFont.family(), family);
+        if (QFontDatabase::families().contains("OPPO Sans 4.0")) {
+            QCOMPARE(QFontInfo(englishFont).family(), QString("OPPO Sans 4.0"));
+            const auto raw = QRawFont::fromFont(englishFont, QFontDatabase::Latin);
+            QCOMPARE(raw.familyName(), QString("OPPO Sans 4.0"));
+            QVERIFY(raw.supportsCharacter('E'));
+        }
+        auto *choice = item(window->contentItem(), "languageChoice");
+        QVERIFY(choice);
+        choice->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(window, Qt::Key_Left);
+        QTRY_COMPARE(backend.uiLanguage(), QString("zh-CN"));
+        QTest::keyClick(window, Qt::Key_Left);
+        QTRY_VERIFY(backend.uiLanguage().isEmpty());
+        QTRY_COMPARE(label->property("text").toString(), QString("Language"));
+        // In the smallest supported window, all controls below the previews
+        // must still be reachable without scrolling the page underneath.
+        auto *settingsScroll = settings->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsScroll);
+        auto *settingsFlick = settingsScroll->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsFlick);
+        QTRY_VERIFY(settingsFlick->property("contentHeight").toReal() > settingsFlick->height());
+        settingsFlick->setProperty("contentY", settingsFlick->property("contentHeight").toReal() - settingsFlick->height());
+        QTRY_VERIFY(settingsFlick->property("atYEnd").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!settings->property("visible").toBool());
+        QTRY_VERIFY(!item(window->contentItem(), "settingsBackdrop"));
+        QCOMPARE(window->property("monitorPage").toString(), QString("cleanup"));
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');
@@ -510,6 +717,54 @@ private slots:
         // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
+
+        // Exercise the recycled rows with a long list in this isolated home.
+        const auto autostart = dir.filePath(".config/autostart");
+        QVERIFY(QDir().mkpath(autostart));
+        for (int i = 0; i < 120; ++i) {
+            const auto name = QString("Entry %1").arg(i, 3, 10, QLatin1Char('0'));
+            QVERIFY(write(autostart + "/" + name + ".desktop",
+                          "[Desktop Entry]\nName=" + name.toUtf8() + "\nExec=true\n"));
+        }
+        QVERIFY(QMetaObject::invokeMethod(window, "navigateTo", Q_ARG(QVariant, QVariant("startup"))));
+        auto *scroll = item(window->contentItem(), "mainScroll");
+        auto *list = item(window->contentItem(), "startupResults-list");
+        QVERIFY(scroll && list);
+        auto *flick = scroll->property("contentItem").value<QQuickItem *>();
+        auto *rows = list->property("contentItem").value<QQuickItem *>();
+        QVERIFY(flick && rows);
+        QTRY_COMPARE(list->property("count").toInt(), 120);
+        QTRY_VERIFY(flick->property("contentHeight").toReal() > 120 * 58);
+        auto rowVisible = [rows](int index) {
+            for (auto *row : rows->childItems())
+                if (row->property("index").isValid() && row->property("index").toInt() == index && row->isVisible())
+                    return true;
+            return false;
+        };
+        QTRY_VERIFY(rowVisible(0));
+        flick->setProperty("contentY", flick->property("contentHeight").toReal() - flick->height());
+        QTRY_VERIFY(rowVisible(119));
+        QVERIFY(rows->childItems().size() < 40);
+        flick->setProperty("contentY", 0.);
+        QTRY_VERIFY(rowVisible(0));
+        QVERIFY(QMetaObject::invokeMethod(window, "navigateTo", Q_ARG(QVariant, QVariant("duplicates"))));
+        QTRY_COMPARE(list->property("count").toInt(), 0);
+
+        QVERIFY(QDir(dir.path()).mkpath("Downloads"));
+        const QByteArray bytes(1024 * 1024, 'a');
+        QVERIFY(write(dir.filePath("Downloads/first.bin"), bytes));
+        QVERIFY(write(dir.filePath("Downloads/second.bin"), bytes));
+        backend.scanDuplicates();
+        QTRY_VERIFY(!backend.scanningDuplicates());
+        QCOMPARE(backend.duplicateGroupCount(), 1);
+        const auto duplicateRows = backend.duplicateRows();
+        QCOMPARE(duplicateRows.size(), 3);
+        QVERIFY(!duplicateRows.first().toMap().value("hash").toString().isEmpty());
+        QCOMPARE(duplicateRows.sliced(1), backend.duplicateGroups().first().toMap().value("files").toList());
+        auto *duplicates = item(window->contentItem(), "duplicateResults-list");
+        QVERIFY(duplicates);
+        QTRY_COMPARE(duplicates->property("count").toInt(), 3);
+        QVERIFY(!window->grabWindow().isNull());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

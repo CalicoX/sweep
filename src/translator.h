@@ -24,6 +24,8 @@ public:
     ~Translator() override;
 
     QString language() const;
+    // An empty override follows Omarchy. An explicit choice is app-local.
+    void setLanguageOverride(const QString &language);
     bool isEmpty() const override;
     QString translate(const char *context, const char *sourceText, const char *disambiguation = nullptr,
                       int n = -1) const override;
@@ -38,6 +40,7 @@ signals:
 private:
     void reload();
 
+    QString m_override;
     QString m_languageFile;
     QString m_catalogDirectory;
     // A translation, and the language whose catalog it came from, so a

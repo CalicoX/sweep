@@ -1,4 +1,14 @@
 {
+  "System": "System",
+  "Language": "Sprog",
+  "Reclaimable": "Kan frigøres",
+  "Selected": "Valgt",
+  "File groups": "Filgrupper",
+  "Threshold": "Grænse",
+  "Installed": "Installeret",
+  "Residue dirs": "Restmapper",
+  "Cleanable": "Kan ryddes",
+  "1 min load": "1 min. belastning",
   "Cleanup": "Oprydning",
   "Health": "Sundhed",
   "Large Files": "Store filer",
@@ -6,5 +16,5 @@
   "Quit": "Afslut",
   "Refresh": "Opdater",
   "Show or hide the shortcuts": "Vis eller skjul genvejene",
-  "Sweep": "Sweep"
+  "Manager": "Manager"
 }

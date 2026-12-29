@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Sweep
-Name[zh_CN]=Sweep 清理优化
-Comment=Clean caches, find large files, and monitor system health
-Comment[zh_CN]=清理系统缓存、发现大文件与监控系统健康
+Name=Manager
+Name[zh_CN]=Manager 系统管家
+Comment=Spatial glass system manager, cleaner, and hardware monitor
+Comment[zh_CN]=系统管理、深度清理与实时硬件监控
 Exec=sweep
 Icon=sweep
 Terminal=false

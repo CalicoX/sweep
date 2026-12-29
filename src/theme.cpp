@@ -4,6 +4,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontDatabase>
+#include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -42,6 +44,21 @@ double luminance(const QColor &c) {
 }
 
 } // namespace
+
+QFont Theme::interfaceFont() {
+    // Choose the same family for Latin and CJK independent of the UI locale.
+    QFont font = QGuiApplication::font();
+    const auto installed = QFontDatabase::families();
+    for (const auto &family : {QStringLiteral("OPPO Sans 4.0"), QStringLiteral("OPPO Sans"),
+                               QStringLiteral("OPPOSans")}) {
+        if (installed.contains(family, Qt::CaseInsensitive)) {
+            font.setFamily(family);
+            font.setHintingPreference(QFont::PreferNoHinting);
+            break;
+        }
+    }
+    return font;
+}
 
 Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, const QString &hyprlandEvents)
     : QObject(parent),

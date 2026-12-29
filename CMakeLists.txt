@@ -9,7 +9,8 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test OpenGL ShaderTools)
+find_program(NODE_EXECUTABLE NAMES node nodejs REQUIRED)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -18,8 +19,26 @@ list(REMOVE_ITEM sweep_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(sweep_core STATIC ${sweep_sources})
 target_include_directories(sweep_core PUBLIC src)
 target_link_libraries(sweep_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus)
+  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::OpenGL)
 target_compile_options(sweep_core PUBLIC -Wall -Wextra)
+
+# Three.js is only used by this offline asset build. The executable does
+# not link a browser or require Node, npm packages or external files at runtime.
+set(mesh_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(mesh_bin "${mesh_dir}/scene.bin")
+set(mesh_header "${mesh_dir}/scene.inc")
+add_custom_command(
+  OUTPUT "${mesh_header}" "${mesh_bin}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${mesh_dir}"
+  COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/bake.cjs" "${mesh_bin}" "${mesh_header}"
+  DEPENDS src/scene/bake.cjs src/scene/models.cjs src/web/three.bundle.min.js
+  VERBATIM)
+target_sources(sweep_core PRIVATE "${mesh_header}")
+target_include_directories(sweep_core PRIVATE "${mesh_dir}")
+qt_add_resources(sweep_core meshes PREFIX "/" BASE "${mesh_dir}" FILES "${mesh_bin}" OPTIONS --no-compress)
+
+qt_add_shaders(sweep_core frost PREFIX "/" BASE "src"
+  FILES src/frost.frag src/modal.frag src/thumbnail.frag)
 
 add_executable(sweep src/main.cpp src/resources.qrc)
 target_link_libraries(sweep PRIVATE sweep_core)

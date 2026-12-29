@@ -1,4 +1,8 @@
-// sweep — one line on what it does.
+// Sweep — Qt Quick system monitor and cleanup manager.
+
+#if defined(__linux__)
+#include <malloc.h>
+#endif
 
 #include <QGuiApplication>
 #include <QIcon>
@@ -11,10 +15,39 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "sceneitem.h"
 #include "theme.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
+#ifdef __GLIBC__
+    // Large, short-lived image decodes and shader compilations otherwise
+    // leave a high-water heap in each worker's arena. Keep this process local,
+    // and respect allocator overrides supplied by the launcher.
+    if (!qEnvironmentVariableIsSet("MALLOC_ARENA_MAX"))
+        mallopt(M_ARENA_MAX, 2);
+    if (!qEnvironmentVariableIsSet("MALLOC_MMAP_THRESHOLD_"))
+        mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    if (!qEnvironmentVariableIsSet("MALLOC_TRIM_THRESHOLD_"))
+        mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+#endif
+    // The atlas holds only small icons and previews. Qt's default tracks
+    // display size and can reserve 32 MiB or more on a high-DPI monitor.
+    if (!qEnvironmentVariableIsSet("QSG_ATLAS_WIDTH"))
+        qputenv("QSG_ATLAS_WIDTH", "1024");
+    if (!qEnvironmentVariableIsSet("QSG_ATLAS_HEIGHT"))
+        qputenv("QSG_ATLAS_HEIGHT", "1024");
+    // Keep each font weight's distance-field texture small as new CJK
+    // glyphs appear. This changes atlas allocation, not glyph resolution.
+    if (!qEnvironmentVariableIsSet("QSG_DISTANCEFIELD_MAX_TEXTURE_SIZE"))
+        qputenv("QSG_DISTANCEFIELD_MAX_TEXTURE_SIZE", "1024");
+
+    // Wayland may supply OpenGL ES. Leave the context version to Qt and
+    // check it in SceneView before loading the platform's shaders.
+    if (!qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+    qmlRegisterType<SceneItem>("Sweep.Graphics", 1, 0, "SceneView");
+
     QGuiApplication app(argc, argv);
     app.setApplicationName("sweep");
     app.setApplicationVersion("0.1.0");
@@ -26,6 +59,7 @@ int main(int argc, char *argv[]) {
     app.setWindowIcon(QIcon::fromTheme("sweep", QIcon(":/sweep.svg")));
 
     QQuickStyle::setStyle("Material");
+    app.setFont(Theme::interfaceFont());
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.
@@ -34,6 +68,8 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     Backend backend;
+    translator.setLanguageOverride(backend.uiLanguage());
+    QObject::connect(&backend, &Backend::uiLanguageChanged, &translator, &Translator::setLanguageOverride);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);

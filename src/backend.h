@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QStringList>
+#include <QSet>
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
@@ -14,6 +15,7 @@ class Backend : public QObject {
 
     Q_PROPERTY(bool scanning READ scanning NOTIFY stateChanged)
     Q_PROPERTY(bool cleaning READ cleaning NOTIFY stateChanged)
+    Q_PROPERTY(bool runningCommand READ runningCommand NOTIFY stateChanged)
     Q_PROPERTY(bool hasScanned READ hasScanned NOTIFY stateChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(bool statusIsError READ statusIsError NOTIFY statusChanged)
@@ -39,14 +41,38 @@ class Backend : public QObject {
     Q_PROPERTY(QString diskSummary READ diskSummary NOTIFY healthChanged)
     Q_PROPERTY(QString loadSummary READ loadSummary NOTIFY healthChanged)
     Q_PROPERTY(QString uptimeSummary READ uptimeSummary NOTIFY healthChanged)
-    Q_PROPERTY(QString bootSummary READ bootSummary NOTIFY healthChanged)
-    Q_PROPERTY(QVariantList topProcesses READ topProcesses NOTIFY healthChanged)
+    Q_PROPERTY(QString bootSummary READ bootSummary NOTIFY bootChanged)
+    Q_PROPERTY(double cpuUsedPercent READ cpuUsedPercent NOTIFY healthChanged)
+    Q_PROPERTY(QString cpuTempText READ cpuTempText NOTIFY healthChanged)
+    Q_PROPERTY(QString cpuModel READ cpuModel NOTIFY healthChanged)
+    Q_PROPERTY(QString kernelVersion READ kernelVersion NOTIFY healthChanged)
+    Q_PROPERTY(double gpuUsedPercent READ gpuUsedPercent NOTIFY gpuChanged)
+    Q_PROPERTY(QString gpuSummary READ gpuSummary NOTIFY gpuChanged)
+    Q_PROPERTY(QString gpuVramSummary READ gpuVramSummary NOTIFY gpuChanged)
+    Q_PROPERTY(QString netDownText READ netDownText NOTIFY healthChanged)
+    Q_PROPERTY(QString netUpText READ netUpText NOTIFY healthChanged)
+    Q_PROPERTY(QVariantList diskPartitions READ diskPartitions NOTIFY partitionsChanged)
+    Q_PROPERTY(QVariantList listeningPorts READ listeningPorts NOTIFY portsChanged)
+    Q_PROPERTY(int pendingUpdates READ pendingUpdates NOTIFY updatesChanged)
+    Q_PROPERTY(QVariantList topProcesses READ topProcesses NOTIFY processesChanged)
     Q_PROPERTY(QStringList failedUnits READ failedUnits NOTIFY healthChanged)
+
+    // Settings
+    Q_PROPERTY(QString uiLanguage READ uiLanguage WRITE setUiLanguage NOTIFY uiLanguageChanged)
+    Q_PROPERTY(QString wallpaperPath READ wallpaperPath WRITE setWallpaperPath NOTIFY wallpaperChanged)
+    Q_PROPERTY(QString wallpaperUrl READ wallpaperUrl NOTIFY wallpaperChanged)
+    Q_PROPERTY(QVariantList wallpaperPresets READ wallpaperPresets NOTIFY wallpaperPresetsChanged)
+    Q_PROPERTY(double glassOpacity READ glassOpacity WRITE setGlassOpacity NOTIFY settingsChanged)
+    Q_PROPERTY(double bgDim READ bgDim WRITE setBgDim NOTIFY settingsChanged)
+    Q_PROPERTY(int autoScanMinutes READ autoScanMinutes WRITE setAutoScanMinutes NOTIFY settingsChanged)
+    Q_PROPERTY(int refreshIntervalSec READ refreshIntervalSec WRITE setRefreshIntervalSec NOTIFY settingsChanged)
 
     // Lemon modules: Startup Items, Duplicates, Uninstaller, Privacy
     Q_PROPERTY(QVariantList startupItems READ startupItems NOTIFY startupChanged)
     Q_PROPERTY(bool scanningDuplicates READ scanningDuplicates NOTIFY duplicatesChanged)
     Q_PROPERTY(QVariantList duplicateGroups READ duplicateGroups NOTIFY duplicatesChanged)
+    Q_PROPERTY(int duplicateGroupCount READ duplicateGroupCount NOTIFY duplicatesChanged)
+    Q_PROPERTY(QVariantList duplicateRows READ duplicateRows NOTIFY duplicatesChanged)
     Q_PROPERTY(qint64 duplicateSavingsBytes READ duplicateSavingsBytes NOTIFY duplicatesChanged)
     Q_PROPERTY(QVariantList installedApps READ installedApps NOTIFY appsChanged)
     Q_PROPERTY(QVariantList privacyItems READ privacyItems NOTIFY privacyChanged)
@@ -56,6 +82,7 @@ public:
 
     bool scanning() const { return m_scanning; }
     bool cleaning() const { return m_cleaning; }
+    bool runningCommand() const { return m_runningCommand; }
     bool hasScanned() const { return m_hasScanned; }
     QString statusText() const { return m_statusText; }
     bool statusIsError() const { return m_statusIsError; }
@@ -80,12 +107,41 @@ public:
     QString loadSummary() const { return m_loadSummary; }
     QString uptimeSummary() const { return m_uptimeSummary; }
     QString bootSummary() const { return m_bootSummary; }
+    double cpuUsedPercent() const { return m_cpuUsedPercent; }
+    QString cpuTempText() const { return m_cpuTempText; }
+    QString cpuModel() const { return m_cpuModel; }
+    QString kernelVersion() const { return m_kernelVersion; }
+    double gpuUsedPercent() const { return m_gpuUsedPercent; }
+    QString gpuSummary() const { return m_gpuSummary; }
+    QString gpuVramSummary() const { return m_gpuVramSummary; }
+    QString netDownText() const { return m_netDownText; }
+    QString netUpText() const { return m_netUpText; }
+    QVariantList diskPartitions() const { return m_diskPartitions; }
+    QVariantList listeningPorts() const { return m_listeningPorts; }
+    int pendingUpdates() const { return m_pendingUpdates; }
     QVariantList topProcesses() const { return m_topProcesses; }
     QStringList failedUnits() const { return m_failedUnits; }
+
+    QString uiLanguage() const { return m_uiLanguage; }
+    void setUiLanguage(const QString &language);
+    QString wallpaperPath() const { return m_wallpaperPath; }
+    void setWallpaperPath(const QString &path);
+    QString wallpaperUrl() const;
+    QVariantList wallpaperPresets() const { return m_wallpaperPresets; }
+    double glassOpacity() const { return m_glassOpacity; }
+    void setGlassOpacity(double value);
+    double bgDim() const { return m_bgDim; }
+    void setBgDim(double value);
+    int autoScanMinutes() const { return m_autoScanMinutes; }
+    void setAutoScanMinutes(int minutes);
+    int refreshIntervalSec() const { return m_refreshIntervalSec; }
+    void setRefreshIntervalSec(int sec);
 
     QVariantList startupItems() const { return m_startupItems; }
     bool scanningDuplicates() const { return m_scanningDuplicates; }
     QVariantList duplicateGroups() const { return m_duplicateGroups; }
+    int duplicateGroupCount() const { return m_duplicateGroups.size(); }
+    QVariantList duplicateRows() const;
     qint64 duplicateSavingsBytes() const { return m_duplicateSavingsBytes; }
     QVariantList installedApps() const { return m_installedApps; }
     QVariantList privacyItems() const { return m_privacyItems; }
@@ -98,8 +154,14 @@ public:
     Q_INVOKABLE void revealFile(const QString &path);
     Q_INVOKABLE void trashFile(const QString &path);
     Q_INVOKABLE void refreshHealth();
+    Q_INVOKABLE void setMonitorPage(const QString &page);
     Q_INVOKABLE void terminateProcess(int pid, const QString &name);
     Q_INVOKABLE void copyCommand(const QString &command);
+    Q_INVOKABLE void runMaintenance(const QString &actionId, const QString &label);
+    Q_INVOKABLE void uninstallPackage(const QString &pkgName);
+    Q_INVOKABLE void pickWallpaper(const QString &fileUrlOrPath);
+    Q_INVOKABLE void refreshWallpaperPresets();
+    Q_INVOKABLE void checkSystemUpdates();
     Q_INVOKABLE void clearStatus();
     Q_INVOKABLE QString formatSize(qint64 bytes) const { return formatBytes(bytes); }
 
@@ -138,19 +200,35 @@ signals:
     void cleanupChanged();
     void filesChanged();
     void healthChanged();
+    void gpuChanged();
+    void portsChanged();
+    void processesChanged();
+    void partitionsChanged();
+    void bootChanged();
+    void updatesChanged();
     void startupChanged();
     void duplicatesChanged();
     void appsChanged();
     void privacyChanged();
+    void uiLanguageChanged(const QString &language);
+    void wallpaperChanged();
+    void wallpaperPresetsChanged();
+    void settingsChanged();
 
 private:
     void setStatus(const QString &text, bool isError = false);
     void recomputeTotals();
+    void runMonitorQuery(const QString &script, std::function<void(int, const QString &)> onDone);
     void runShellAsync(const QString &script, std::function<void(int, const QString &)> onDone);
+    void loadSettings();
+    void saveSettings() const;
+    void applyTimers();
+    void sampleCpuAndNet();
 
     QString m_homeDir;
     bool m_scanning = false;
     bool m_cleaning = false;
+    bool m_runningCommand = false;
     bool m_hasScanned = false;
     bool m_scanningFiles = false;
 
@@ -175,9 +253,42 @@ private:
     QString m_loadSummary;
     QString m_uptimeSummary;
     QString m_bootSummary;
+    double m_cpuUsedPercent = 0.0;
+    QString m_cpuTempText = "--";
+    QString m_cpuModel;
+    QString m_kernelVersion;
+    double m_gpuUsedPercent = 0.0;
+    QString m_gpuSummary = "--";
+    QString m_gpuVramSummary = "--";
+    QString m_netDownText = "0 B/s";
+    QString m_netUpText = "0 B/s";
+    QVariantList m_diskPartitions;
+    QVariantList m_listeningPorts;
+    int m_pendingUpdates = -1;
     QVariantList m_topProcesses;
     QStringList m_failedUnits;
     int m_healthScore = 100;
+
+    quint64 m_prevCpuTotal = 0;
+    quint64 m_prevCpuIdle = 0;
+    quint64 m_prevNetRx = 0;
+    quint64 m_prevNetTx = 0;
+    qint64 m_prevNetMs = 0;
+
+    // Settings
+    QString m_settingsFile;
+    QString m_uiLanguage;
+    QString m_wallpaperPath;
+    QVariantList m_wallpaperPresets;
+    double m_glassOpacity = 0.56;
+    double m_bgDim = 0.40;
+    int m_autoScanMinutes = 60;
+    int m_refreshIntervalSec = 5;
+    QString m_monitorPage = "overview";
+    QSet<QString> m_pendingQueries;
+    bool m_periodicMonitoring = false;
+    QTimer m_healthTimer;
+    QTimer m_autoScanTimer;
 
     QVariantList m_startupItems;
     bool m_scanningDuplicates = false;

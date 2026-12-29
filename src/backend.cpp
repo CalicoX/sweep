@@ -2,6 +2,7 @@
 
 #include <QClipboard>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QSaveFile>
 #include <QDir>
@@ -10,11 +11,14 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMetaObject>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStorageInfo>
+#include <QSysInfo>
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
@@ -93,8 +97,314 @@ Backend::Backend(const QString &homeOverride, QObject *parent)
     m_statusTimer.setInterval(4500);
     connect(&m_statusTimer, &QTimer::timeout, this, &Backend::clearStatus);
 
+    m_kernelVersion = QSysInfo::kernelVersion();
+    QFile cpuFile("/proc/cpuinfo");
+    if (cpuFile.open(QIODevice::ReadOnly)) {
+        const QString text = QString::fromUtf8(cpuFile.readAll());
+        for (const QString &line : text.split('\n')) {
+            if (line.startsWith("model name")) {
+                m_cpuModel = line.section(':', 1).trimmed();
+                break;
+            }
+        }
+    }
+
+    connect(&m_healthTimer, &QTimer::timeout, this, &Backend::refreshHealth);
+    connect(&m_autoScanTimer, &QTimer::timeout, this, [this]() {
+        if (!m_scanning && !m_cleaning && !m_runningCommand)
+            startScan();
+    });
+
+    m_settingsFile = m_homeDir + "/.config/manager/settings.json";
     if (homeOverride.isEmpty())
+        refreshWallpaperPresets();
+    loadSettings();
+    if (homeOverride.isEmpty()) {
+        m_periodicMonitoring = true;
+        applyTimers();
         refreshHealth();
+        checkSystemUpdates();
+    }
+}
+
+void Backend::setUiLanguage(const QString &language) {
+    if (language == m_uiLanguage || (!language.isEmpty() && language != "en" && language != "zh-CN"))
+        return;
+    m_uiLanguage = language;
+    saveSettings();
+    emit uiLanguageChanged(language);
+}
+
+QString Backend::wallpaperUrl() const {
+    if (m_wallpaperPath.isEmpty() || !QFileInfo::exists(m_wallpaperPath))
+        return {};
+    return QUrl::fromLocalFile(m_wallpaperPath).toString();
+}
+
+void Backend::setWallpaperPath(const QString &path) {
+    const QString cleaned = path.trimmed();
+    if (cleaned == m_wallpaperPath)
+        return;
+    m_wallpaperPath = cleaned;
+    saveSettings();
+    emit wallpaperChanged();
+}
+
+void Backend::pickWallpaper(const QString &fileUrlOrPath) {
+    QString local = fileUrlOrPath.trimmed();
+    if (local.startsWith("file://"))
+        local = QUrl(local).toLocalFile();
+    if (local.isEmpty() || !QFileInfo::exists(local))
+        return;
+    setWallpaperPath(local);
+    setStatus(tr("Wallpaper updated"));
+}
+
+void Backend::setGlassOpacity(double value) {
+    const double clamped = qBound(0.28, value, 0.85);
+    if (qFuzzyCompare(clamped, m_glassOpacity))
+        return;
+    m_glassOpacity = clamped;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void Backend::setBgDim(double value) {
+    const double clamped = qBound(0.10, value, 0.78);
+    if (qFuzzyCompare(clamped, m_bgDim))
+        return;
+    m_bgDim = clamped;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void Backend::setAutoScanMinutes(int minutes) {
+    const int clamped = qBound(0, minutes, 1440);
+    if (clamped == m_autoScanMinutes)
+        return;
+    m_autoScanMinutes = clamped;
+    saveSettings();
+    applyTimers();
+    emit settingsChanged();
+}
+
+void Backend::setRefreshIntervalSec(int sec) {
+    const int clamped = qBound(2, sec, 60);
+    if (clamped == m_refreshIntervalSec)
+        return;
+    m_refreshIntervalSec = clamped;
+    saveSettings();
+    applyTimers();
+    emit settingsChanged();
+}
+
+void Backend::applyTimers() {
+    if (!m_periodicMonitoring)
+        return;
+    m_healthTimer.setInterval(m_refreshIntervalSec * 1000);
+    if (!m_monitorPage.isEmpty() && !m_healthTimer.isActive())
+        m_healthTimer.start();
+
+    if (m_autoScanMinutes > 0) {
+        m_autoScanTimer.setInterval(m_autoScanMinutes * 60 * 1000);
+        m_autoScanTimer.start();
+    } else {
+        m_autoScanTimer.stop();
+    }
+}
+
+void Backend::refreshWallpaperPresets() {
+    QVariantList list;
+    QSet<QString> seen;
+    auto addPreset = [&](const QString &name, const QString &path, bool system = false) {
+        QFileInfo info(path);
+        const QString canon = info.canonicalFilePath();
+        if (canon.isEmpty() || !info.isFile() || seen.contains(canon))
+            return;
+        seen.insert(canon);
+        QVariantMap item;
+        item["name"] = name;
+        item["system"] = system;
+        item["path"] = canon;
+        item["url"] = QUrl::fromLocalFile(canon).toString();
+        list.append(item);
+    };
+
+    // 1. Active Omarchy theme wallpaper (~/.local/state/omarchy/current/background)
+    const QString activeBg = m_homeDir + "/.local/state/omarchy/current/background";
+    addPreset(tr("System Wallpaper"), activeBg, true);
+
+    // 2. All wallpapers from the currently active Omarchy theme
+    QDir currentThemeBg(m_homeDir + "/.local/state/omarchy/current/theme/backgrounds");
+    for (const QFileInfo &fi : currentThemeBg.entryInfoList({"*.jpg", "*.jpeg", "*.png", "*.webp"}, QDir::Files, QDir::Name)) {
+        addPreset(fi.completeBaseName(), fi.absoluteFilePath());
+        if (list.size() >= 12)
+            break;
+    }
+
+    // 3. Additional wallpapers from other installed Omarchy themes if room remains
+    if (list.size() < 12) {
+        QDir themesDir(m_homeDir + "/.config/omarchy/themes");
+        for (const QString &themeName : themesDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+            QDir bgDir(themesDir.filePath(themeName + "/backgrounds"));
+            for (const QFileInfo &fi : bgDir.entryInfoList({"*.jpg", "*.jpeg", "*.png", "*.webp"}, QDir::Files, QDir::Name)) {
+                addPreset(fi.completeBaseName(), fi.absoluteFilePath());
+                if (list.size() >= 12)
+                    break;
+            }
+            if (list.size() >= 12)
+                break;
+        }
+    }
+
+    if (m_wallpaperPresets != list) {
+        m_wallpaperPresets = list;
+        emit wallpaperPresetsChanged();
+    }
+    if (m_wallpaperPath.isEmpty() && !m_wallpaperPresets.isEmpty()) {
+        m_wallpaperPath = m_wallpaperPresets.first().toMap().value("path").toString();
+        emit wallpaperChanged();
+    }
+}
+
+void Backend::loadSettings() {
+    if (m_settingsFile.isEmpty())
+        return;
+    QFile f(m_settingsFile);
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject obj = QJsonDocument::fromJson(f.readAll()).object();
+    const QString language = obj.value("uiLanguage").toString();
+    if (language == "zh-CN" || language == "en")
+        m_uiLanguage = language;
+    const QString savedWp = obj.value("wallpaperPath").toString();
+    if (!savedWp.isEmpty() && QFileInfo::exists(savedWp) && savedWp != m_wallpaperPath) {
+        m_wallpaperPath = savedWp;
+        emit wallpaperChanged();
+    }
+    if (obj.contains("glassOpacity"))
+        m_glassOpacity = qBound(0.28, obj.value("glassOpacity").toDouble(0.56), 0.85);
+    if (obj.contains("bgDim"))
+        m_bgDim = qBound(0.10, obj.value("bgDim").toDouble(0.40), 0.78);
+    if (obj.contains("autoScanMinutes"))
+        m_autoScanMinutes = qBound(0, obj.value("autoScanMinutes").toInt(60), 1440);
+    if (obj.contains("refreshIntervalSec"))
+        m_refreshIntervalSec = qBound(2, obj.value("refreshIntervalSec").toInt(5), 60);
+    emit settingsChanged();
+}
+
+void Backend::saveSettings() const {
+    if (m_settingsFile.isEmpty())
+        return;
+    QDir().mkpath(QFileInfo(m_settingsFile).absolutePath());
+    QJsonObject obj;
+    obj["uiLanguage"] = m_uiLanguage;
+    obj["wallpaperPath"] = m_wallpaperPath;
+    obj["glassOpacity"] = m_glassOpacity;
+    obj["bgDim"] = m_bgDim;
+    obj["autoScanMinutes"] = m_autoScanMinutes;
+    obj["refreshIntervalSec"] = m_refreshIntervalSec;
+    QSaveFile f(m_settingsFile);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+        f.commit();
+    }
+}
+
+void Backend::sampleCpuAndNet() {
+    // 1. CPU usage from /proc/stat
+    QFile statFile("/proc/stat");
+    if (statFile.open(QIODevice::ReadOnly)) {
+        const QString firstLine = QString::fromUtf8(statFile.readLine()).trimmed();
+        const QStringList parts = firstLine.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+        if (parts.size() >= 5 && parts[0] == "cpu") {
+            quint64 total = 0;
+            for (int i = 1; i < parts.size(); ++i)
+                total += parts[i].toULongLong();
+            const quint64 idle = parts[4].toULongLong() + (parts.size() > 5 ? parts[5].toULongLong() : 0);
+            if (m_prevCpuTotal > 0 && total > m_prevCpuTotal) {
+                const quint64 dt = total - m_prevCpuTotal;
+                const quint64 di = idle >= m_prevCpuIdle ? (idle - m_prevCpuIdle) : 0;
+                m_cpuUsedPercent = qBound(0.0, (1.0 - static_cast<double>(di) / static_cast<double>(dt)) * 100.0, 100.0);
+            }
+            m_prevCpuTotal = total;
+            m_prevCpuIdle = idle;
+        }
+    }
+
+    // 2. CPU temperature from hwmon (prefer k10temp / zenpower / coretemp)
+    QDir hwmon("/sys/class/hwmon");
+    int bestTemp = -1;
+    int fallbackTemp = -1;
+    for (const QString &entry : hwmon.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        const QString dirPath = hwmon.filePath(entry);
+        QFile nf(dirPath + "/name");
+        QString name;
+        if (nf.open(QIODevice::ReadOnly))
+            name = QString::fromUtf8(nf.readAll()).trimmed().toLower();
+        QFile tf(dirPath + "/temp1_input");
+        if (!tf.open(QIODevice::ReadOnly))
+            continue;
+        bool ok = false;
+        const int milliC = QString::fromUtf8(tf.readAll()).trimmed().toInt(&ok);
+        if (!ok || milliC <= 0 || milliC > 130000)
+            continue;
+        if (name.contains("k10temp") || name.contains("zenpower") || name.contains("coretemp")) {
+            bestTemp = milliC / 1000;
+            break;
+        }
+        if (fallbackTemp < 0)
+            fallbackTemp = milliC / 1000;
+    }
+    const int tempC = bestTemp > 0 ? bestTemp : fallbackTemp;
+    if (tempC > 0)
+        m_cpuTempText = QString("%1°C").arg(tempC);
+
+    // 3. Network speed from /proc/net/dev
+    QFile netFile("/proc/net/dev");
+    if (netFile.open(QIODevice::ReadOnly)) {
+        quint64 rx = 0, tx = 0;
+        const QStringList lines = QString::fromUtf8(netFile.readAll()).split('\n', Qt::SkipEmptyParts);
+        for (int i = 2; i < lines.size(); ++i) {
+            const QString line = lines[i].trimmed();
+            const int colon = line.indexOf(':');
+            if (colon < 0)
+                continue;
+            const QString iface = line.left(colon).trimmed();
+            if (iface == "lo" || iface.startsWith("docker") || iface.startsWith("veth"))
+                continue;
+            const QStringList cols = line.mid(colon + 1).trimmed().split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+            if (cols.size() >= 9) {
+                rx += cols[0].toULongLong();
+                tx += cols[8].toULongLong();
+            }
+        }
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_prevNetMs > 0 && nowMs > m_prevNetMs) {
+            const double sec = static_cast<double>(nowMs - m_prevNetMs) / 1000.0;
+            const qint64 rxRate = rx >= m_prevNetRx ? static_cast<qint64>((rx - m_prevNetRx) / sec) : 0;
+            const qint64 txRate = tx >= m_prevNetTx ? static_cast<qint64>((tx - m_prevNetTx) / sec) : 0;
+            m_netDownText = formatBytes(rxRate) + "/s";
+            m_netUpText = formatBytes(txRate) + "/s";
+        }
+        m_prevNetRx = rx;
+        m_prevNetTx = tx;
+        m_prevNetMs = nowMs;
+    }
+}
+
+void Backend::checkSystemUpdates() {
+    runShellAsync("(command -v checkupdates >/dev/null && checkupdates 2>/dev/null || pacman -Qu 2>/dev/null) | wc -l",
+                  [this](int code, const QString &out) {
+                      if (code == 0) {
+                          bool ok = false;
+                          const int count = out.trimmed().toInt(&ok);
+                          if (ok) {
+                              m_pendingUpdates = count;
+                              emit updatesChanged();
+                          }
+                      }
+                  });
 }
 
 void Backend::setStatus(const QString &text, bool isError) {
@@ -536,7 +846,37 @@ void Backend::trashFile(const QString &path) {
     }
 }
 
+void Backend::setMonitorPage(const QString &page) {
+    if (m_monitorPage == page)
+        return;
+    const bool resuming = m_monitorPage.isEmpty();
+    m_monitorPage = page;
+    if (!m_periodicMonitoring)
+        return;
+    if (page.isEmpty()) {
+        m_healthTimer.stop();
+        return;
+    }
+    // The auto-scan timer is independent and keeps its configured schedule.
+    if (resuming)
+        m_healthTimer.start();
+    if (resuming || page == "health" || page == "overview" || page == "startup")
+        refreshHealth();
+}
+
+void Backend::runMonitorQuery(const QString &script, std::function<void(int, const QString &)> onDone) {
+    if (m_pendingQueries.contains(script))
+        return;
+    m_pendingQueries.insert(script);
+    runShellAsync(script, [this, script, onDone](int code, const QString &output) {
+        m_pendingQueries.remove(script);
+        onDone(code, output);
+    });
+}
+
 void Backend::refreshHealth() {
+    sampleCpuAndNet();
+
     // Memory & Swap
     QFile memFile("/proc/meminfo");
     if (memFile.open(QIODevice::ReadOnly)) {
@@ -583,32 +923,118 @@ void Backend::refreshHealth() {
                                 : (h > 0 ? QString("%1h %2m").arg(h).arg(m) : QString("%1m").arg(m));
     }
 
+    if (m_monitorPage == "health") {
+        // Mounted disk partitions
+        QVariantList parts;
+        QSet<QByteArray> seenDev;
+        for (const QStorageInfo &vol : QStorageInfo::mountedVolumes()) {
+            if (!vol.isValid() || !vol.isReady() || vol.bytesTotal() <= 0)
+                continue;
+            const QByteArray fs = vol.fileSystemType();
+            if (fs == "tmpfs" || fs == "devtmpfs" || fs == "squashfs" || fs == "overlay" || fs == "efivarfs")
+                continue;
+            if (seenDev.contains(vol.device()))
+                continue;
+            seenDev.insert(vol.device());
+            const qint64 total = vol.bytesTotal();
+            const qint64 used = qMax<qint64>(0, total - vol.bytesAvailable());
+            QVariantMap p;
+            p["mount"] = vol.rootPath();
+            p["fs"] = QString::fromUtf8(fs);
+            p["usedPercent"] = total > 0 ? (static_cast<double>(used) * 100.0 / static_cast<double>(total)) : 0.0;
+            p["summary"] = QString("%1 / %2").arg(formatBytes(used), formatBytes(total));
+            parts.append(p);
+            if (parts.size() >= 6)
+                break;
+        }
+        if (m_diskPartitions != parts) {
+            m_diskPartitions = parts;
+            emit partitionsChanged();
+        }
+    }
+
     m_healthScore = computeHealthScore(m_memoryUsedPercent, m_diskUsedPercent, m_totalReclaimableBytes, m_failedUnits.size());
     emit healthChanged();
 
+    // Only request data used by the current view. Boot time is constant
+    // throughout a session and listening ports are only shown on Health.
+    if ((m_monitorPage == "startup" || m_monitorPage == "health") && m_bootSummary.isEmpty()) {
+        runMonitorQuery("systemd-analyze time 2>/dev/null | head -n 1",
+                      [this](int code, const QString &out) {
+                          if (code == 0 && !out.trimmed().isEmpty()) {
+                              m_bootSummary = out.trimmed();
+                              emit bootChanged();
+                          }
+                      });
+    }
+    if (m_monitorPage != "health" && m_monitorPage != "overview")
+        return;
+    if (m_monitorPage == "health") {
+        // Active listening ports
+        runMonitorQuery("ss -tulnp 2>/dev/null | awk 'NR>1 {print $1\"\\t\"$5\"\\t\"$7}' | head -n 12",
+                      [this](int code, const QString &out) {
+                          if (code == 0) {
+                              QVariantList ports;
+                              for (const QString &line : out.split('\n', Qt::SkipEmptyParts)) {
+                                  const QStringList cols = line.split('\t');
+                                  if (cols.size() < 2)
+                                      continue;
+                                  QVariantMap pm;
+                                  pm["proto"] = cols[0].toUpper();
+                                  pm["address"] = cols[1];
+                                  QString proc = cols.size() >= 3 ? cols[2] : QString();
+                                  static const QRegularExpression re(QStringLiteral("\"([^\"]+)\""));
+                                  const auto m = re.match(proc);
+                                  pm["process"] = m.hasMatch() ? m.captured(1) : QStringLiteral("system");
+                                  ports.append(pm);
+                              }
+                              if (m_listeningPorts != ports) {
+                                  m_listeningPorts = ports;
+                                  emit portsChanged();
+                              }
+                          }
+                      });
+    }
+
+    // GPU telemetry (NVIDIA when present)
+    runMonitorQuery("command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n 1",
+                  [this](int code, const QString &out) {
+                      if (code == 0 && !out.trimmed().isEmpty()) {
+                          const QStringList c = out.trimmed().split(',');
+                          if (c.size() >= 5) {
+                              const QString name = c[0].trimmed().replace("NVIDIA GeForce ", "");
+                              const double util = c[1].trimmed().toDouble();
+                              const int memUsed = c[2].trimmed().toInt();
+                              const int memTot = c[3].trimmed().toInt();
+                              const int temp = c[4].trimmed().toInt();
+                              m_gpuUsedPercent = qBound(0.0, util, 100.0);
+                              m_gpuSummary = temp > 0
+                                  ? QString("%1 · %2% · %3°C").arg(name).arg(qRound(util)).arg(temp)
+                                  : QString("%1 · %2%").arg(name).arg(qRound(util));
+                              m_gpuVramSummary = QString("%1 / %2 MiB").arg(memUsed).arg(memTot);
+                              emit gpuChanged();
+                          }
+                      }
+                  });
+
     // Top processes by RSS
-    runShellAsync("LC_ALL=C ps -eo pid,user,rss,pcpu,comm --sort=-rss 2>/dev/null | head -n 15",
+    runMonitorQuery("LC_ALL=C ps -eo pid,user,rss,pcpu,comm --sort=-rss 2>/dev/null | head -n 15",
                   [this](int code, const QString &out) {
                       if (code == 0) {
                           m_topProcesses = parseTopProcesses(out, 12);
-                          emit healthChanged();
+                          emit processesChanged();
                       }
                   });
 
-    // Failed systemd units & boot time
-    runShellAsync("(systemctl --failed --no-legend --no-pager 2>/dev/null; systemctl --user --failed --no-legend --no-pager 2>/dev/null)",
+    // Failed systemd units
+    runMonitorQuery("(systemctl --failed --no-legend --no-pager 2>/dev/null; systemctl --user --failed --no-legend --no-pager 2>/dev/null)",
                   [this](int, const QString &out) {
-                      m_failedUnits = parseFailedUnits(out);
+                      const auto failed = parseFailedUnits(out);
+                      if (m_failedUnits == failed)
+                          return;
+                      m_failedUnits = failed;
                       m_healthScore = computeHealthScore(m_memoryUsedPercent, m_diskUsedPercent, m_totalReclaimableBytes, m_failedUnits.size());
                       emit healthChanged();
-                  });
-
-    runShellAsync("systemd-analyze time 2>/dev/null | head -n 1",
-                  [this](int code, const QString &out) {
-                      if (code == 0 && !out.trimmed().isEmpty()) {
-                          m_bootSummary = out.trimmed();
-                          emit healthChanged();
-                      }
                   });
 }
 
@@ -628,6 +1054,119 @@ void Backend::copyCommand(const QString &command) {
         cb->setText(command);
         setStatus(tr("Command copied to clipboard"));
     }
+}
+
+namespace {
+void runPkexecAsync(QObject *owner, const QStringList &cmdArgs, const QString &polkitReason,
+                    std::function<void(int, const QString &)> onDone) {
+    if (cmdArgs.isEmpty()) {
+        if (onDone)
+            onDone(-1, {});
+        return;
+    }
+    // Hint Omarchy's polkit dialog with a clear one-line reason when available.
+    if (!polkitReason.isEmpty()) {
+        QProcess::execute("omarchy-shell", {"-q", "omarchy.polkit", "expect", cmdArgs.join(' '), polkitReason});
+    }
+    auto *proc = new QProcess(owner);
+    QObject::connect(proc, &QProcess::finished, owner, [proc, onDone](int code, QProcess::ExitStatus status) {
+        const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+        if (onDone)
+            onDone(status == QProcess::NormalExit ? code : -1, err);
+        proc->deleteLater();
+    });
+    proc->start("pkexec", cmdArgs);
+}
+} // namespace
+
+void Backend::runMaintenance(const QString &actionId, const QString &label) {
+    if (m_runningCommand || m_cleaning)
+        return;
+
+    QStringList args;
+    QString reason;
+    if (actionId == "pacman") {
+        if (QFileInfo::exists("/usr/bin/paccache"))
+            args = {"paccache", "-rk2"};
+        else
+            args = {"pacman", "-Sc", "--noconfirm"};
+        reason = QStringLiteral("Manager wants to trim pacman package cache");
+    } else if (actionId == "journal") {
+        args = {"journalctl", "--vacuum-size=200M"};
+        reason = QStringLiteral("Manager wants to vacuum systemd journal logs");
+    } else if (actionId == "orphans") {
+        QProcess probe;
+        probe.start("pacman", {"-Qtdq"});
+        QStringList orphans;
+        if (probe.waitForFinished(4000) && probe.exitCode() == 0) {
+            orphans = QString::fromUtf8(probe.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+        }
+        if (orphans.isEmpty()) {
+            setStatus(tr("No orphan packages to remove"));
+            return;
+        }
+        args = QStringList{"pacman", "-Rns", "--noconfirm"} + orphans;
+        reason = QStringLiteral("Manager wants to remove unused orphan packages");
+    } else if (actionId == "drop_caches") {
+        args = {"sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches"};
+        reason = QStringLiteral("Manager wants to release Linux page caches");
+    } else if (actionId == "flush_dns") {
+        args = {"resolvectl", "flush-caches"};
+        reason = QStringLiteral("Manager wants to flush system DNS caches");
+    } else if (actionId == "reset_failed") {
+        QProcess::startDetached("systemctl", {"--user", "reset-failed"});
+        args = {"systemctl", "reset-failed"};
+        reason = QStringLiteral("Manager wants to reset failed systemd services");
+    } else if (actionId == "trim_ssd") {
+        args = {"fstrim", "-av"};
+        reason = QStringLiteral("Manager wants to run SSD TRIM optimization");
+    } else {
+        return;
+    }
+
+    m_runningCommand = true;
+    emit stateChanged();
+    const QString display = label.isEmpty() ? actionId : label;
+    setStatus(tr("Running %1...").arg(display));
+
+    runPkexecAsync(this, args, reason, [this, display](int code, const QString &) {
+        m_runningCommand = false;
+        emit stateChanged();
+        if (code == 0) {
+            setStatus(tr("Completed %1").arg(display));
+            refreshHealth();
+            if (m_hasScanned)
+                startScan();
+        } else {
+            setStatus(tr("Maintenance cancelled or failed"), true);
+        }
+    });
+}
+
+void Backend::uninstallPackage(const QString &pkgName) {
+    if (m_runningCommand || m_cleaning)
+        return;
+    static const QRegularExpression validPkg(QStringLiteral("^[a-zA-Z0-9@._+-]+$"));
+    if (!validPkg.match(pkgName).hasMatch())
+        return;
+
+    m_runningCommand = true;
+    emit stateChanged();
+    setStatus(tr("Uninstalling %1...").arg(pkgName));
+
+    const QStringList args{"pacman", "-Rns", "--noconfirm", pkgName};
+    const QString reason = QStringLiteral("Manager wants to uninstall package ") + pkgName;
+    runPkexecAsync(this, args, reason, [this, pkgName](int code, const QString &) {
+        m_runningCommand = false;
+        emit stateChanged();
+        if (code == 0) {
+            setStatus(tr("Uninstalled %1").arg(pkgName));
+            refreshApps();
+            refreshHealth();
+        } else {
+            setStatus(tr("Could not uninstall %1").arg(pkgName), true);
+        }
+    });
 }
 
 // ---------- Lemon Modules: Startup, Duplicates, Apps, Privacy ----------
@@ -816,6 +1355,20 @@ QVariantList Backend::findDuplicateGroups(const QString &rootDir, qint64 minByte
     return groups;
 }
 
+QVariantList Backend::duplicateRows() const {
+    // One header followed by its files. Use implicit sharing for the file
+    // maps, allowing the view to recycle rows even in a single huge group.
+    QVariantList rows;
+    for (const auto &item : m_duplicateGroups) {
+        const auto group = item.toMap();
+        rows.append(QVariantMap{{"hash", group.value("hash")},
+                                {"sizeText", group.value("sizeText")},
+                                {"savingsText", group.value("savingsText")}});
+        rows.append(group.value("files").toList());
+    }
+    return rows;
+}
+
 void Backend::scanDuplicates() {
     if (m_scanningDuplicates)
         return;
@@ -932,6 +1485,7 @@ void Backend::refreshPrivacy() {
             {"id", "recent"},
             {"name", "Recently Used Files"},
             {"description", "~/.local/share/recently-used.xbel"},
+            {"sizeBytes", sz},
             {"sizeText", formatBytes(sz)},
             {"cleanable", true}
         });
@@ -944,6 +1498,7 @@ void Backend::refreshPrivacy() {
                 {"id", "trash"},
                 {"name", "Trash Bin"},
                 {"description", "~/.local/share/Trash/files"},
+                {"sizeBytes", sz},
                 {"sizeText", formatBytes(sz)},
                 {"cleanable", true}
             });
