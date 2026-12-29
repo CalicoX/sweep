@@ -18,18 +18,14 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Install git for the checkout
-        run: pacman -Syu --noconfirm --needed git
-
-      - uses: actions/checkout@v4
-
-      - name: Install the package's dependencies
-        # Include the offline mesh and shader build tools until the package lists them.
+      - name: Install checkout, build and test dependencies
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/omacom/omarchy-pkgs/master/pkgbuilds/${{ github.event.repository.name }}/PKGBUILD" -o "$RUNNER_TEMP/PKGBUILD"
-          source "$RUNNER_TEMP/PKGBUILD"
-          deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
-          pacman -S --noconfirm --needed base-devel cmake dbus nodejs qt6-shadertools qt6-svg "${deps[@]%%[<>=]*}"
+          pacman -Syu --noconfirm --needed git base-devel cmake dbus nodejs python \
+            qt6-base qt6-declarative qt6-shadertools qt6-svg kwindowsystem ttf-dejavu
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up a user and a locale like a desktop's
         # Root can read any file, so tests about unreadable ones need an ordinary user, with a second group for tests that change a file's group; and the container generates no locale.
