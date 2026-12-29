@@ -11,11 +11,18 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#ifdef SWEEP_BLUR_BEHIND
+#include <KWindowEffects>
+#include <QQuickItem>
+#endif
 #include <QTimer>
 #include <QUrl>
 
 #include "backend.h"
+#include "resident.h"
 #include "sceneitem.h"
+#include "flowitem.h"
+#include "navigationicons.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -37,16 +44,15 @@ int main(int argc, char *argv[]) {
         qputenv("QSG_ATLAS_WIDTH", "1024");
     if (!qEnvironmentVariableIsSet("QSG_ATLAS_HEIGHT"))
         qputenv("QSG_ATLAS_HEIGHT", "1024");
-    // Keep each font weight's distance-field texture small as new CJK
-    // glyphs appear. This changes atlas allocation, not glyph resolution.
-    if (!qEnvironmentVariableIsSet("QSG_DISTANCEFIELD_MAX_TEXTURE_SIZE"))
-        qputenv("QSG_DISTANCEFIELD_MAX_TEXTURE_SIZE", "1024");
+
+    QQuickWindow::setDefaultAlphaBuffer(true);
 
     // Wayland may supply OpenGL ES. Leave the context version to Qt and
     // check it in SceneView before loading the platform's shaders.
     if (!qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
         QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
     qmlRegisterType<SceneItem>("Sweep.Graphics", 1, 0, "SceneView");
+    qmlRegisterType<FlowItem>("Sweep.Graphics", 1, 0, "FlowView");
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("sweep");
@@ -58,6 +64,16 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName("sweep");
     app.setWindowIcon(QIcon::fromTheme("sweep", QIcon(":/sweep.svg")));
 
+    Resident resident;
+    const bool preview = qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT");
+    const auto args = app.arguments();
+    const bool background = args.contains("--background");
+    const bool performance = args.contains("--performance");
+    if (!preview) {
+        int result = resident.start(args.contains("--quit") ? "quit" : background ? "background" : performance ? "performance" : "show");
+        if (result >= 0) return result;
+    }
+    app.setQuitOnLastWindowClosed(false);
     QQuickStyle::setStyle("Material");
     app.setFont(Theme::interfaceFont());
 
@@ -72,13 +88,38 @@ int main(int argc, char *argv[]) {
     QObject::connect(&backend, &Backend::uiLanguageChanged, &translator, &Translator::setLanguageOverride);
 
     QQmlApplicationEngine engine;
+    engine.addImageProvider("navigation", new NavigationIcons);
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.setInitialProperties({{"backgroundStart", background}, {"currentPage", performance ? "performance" : "overview"}});
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    window->setPersistentSceneGraph(false);
+    window->setPersistentGraphics(false);
+    QObject::connect(window, &QWindow::visibleChanged, window, [window](bool visible) {
+        if (!visible) window->releaseResources();
+    });
+    resident.attach(&backend, window);
+    if (background) backend.setMonitorPage("");
+#ifdef SWEEP_BLUR_BEHIND
+    if (window && (app.platformName().startsWith("wayland") || app.platformName() == "xcb")) {
+        if (auto *pane = window->findChild<QQuickItem *>("sidebar")) {
+            const auto syncBlur = [window, pane] {
+                const bool enabled = pane->isVisible() && pane->x() == 0 && pane->width() > 0;
+                KWindowEffects::enableBlurBehind(window, enabled, QRegion(pane->mapRectToScene(pane->boundingRect()).toRect()));
+            };
+            QObject::connect(pane, &QQuickItem::widthChanged, pane, syncBlur);
+            QObject::connect(pane, &QQuickItem::heightChanged, pane, syncBlur);
+            QObject::connect(pane, &QQuickItem::visibleChanged, pane, syncBlur);
+            syncBlur();
+        }
+    }
+#endif
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
@@ -105,7 +146,7 @@ int main(int argc, char *argv[]) {
         QTimer::singleShot(800 + keys.size() * 300 + delay, &app, [&engine, shot] {
             if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()))
                 window->grabWindow().save(shot);
-            QCoreApplication::quit();
+            QCoreApplication::exit(0);
         });
     }
 

@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "stillpilot.manager",
+  "name": "Manager",
+  "version": "1.0.0",
+  "author": "stillpilot",
+  "license": "MIT",
+  "description": "Manager performance panel with live system trends and application usage.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "ManagerPanel.qml"
+  },
+  "barWidget": {
+    "displayName": "Manager",
+    "description": "Live CPU, memory, and GPU stats",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

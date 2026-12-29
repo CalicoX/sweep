@@ -1,0 +1,89 @@
+--- a/io.github.sahzudin.omassh/Panel.qml
++++ b/io.github.sahzudin.omassh/Panel.qml
+@@ -203,6 +203,7 @@
+     owner: root
+     bar: root.bar
+     open: root.opened
++    padding: Style.space(20)
+     focusTarget: searchField
+     contentWidth: panel.fittedContentWidth(Style.space(400))
+     contentHeight: panel.fittedContentHeight(contentColumn.implicitHeight, Style.space(580))
+@@ -255,7 +256,7 @@
+                 text: "SSH connections"
+                 textFormat: Text.PlainText
+                 color: root.foreground
+-                font.family: root.fontFamily
++                font.family: "Noto Sans"
+                 font.pixelSize: Style.font.title
+                 font.weight: Font.DemiBold
+               }
+@@ -265,7 +266,7 @@
+                   : root.hosts.length + (root.hosts.length === 1 ? " host" : " hosts")
+                 textFormat: Text.PlainText
+                 color: root.dim
+-                font.family: root.fontFamily
++                font.family: "Noto Sans"
+                 font.pixelSize: Style.font.bodySmall
+               }
+             }
+@@ -284,6 +285,16 @@
+             id: searchField
+             width: parent.width
+             foreground: root.foreground
++            font.family: "Noto Sans"
++            font.pixelSize: Style.space(13)
++            horizontalPadding: Style.space(14)
++            placeholderTextColor: "#aab3c2"
++            background: Rectangle {
++              implicitHeight: Style.space(36)
++              radius: height / 2
++              color: "#26000000"
++              border.color: searchField.activeFocus ? "#60ffffff" : "#28ffffff"
++            }
+             placeholderText: "Search aliases, users, hosts…"
+             text: root.query
+             onTextChanged: root.query = text
+@@ -347,6 +358,9 @@
+                 required property int index
+                 width: hostColumn.width
+                 implicitHeight: Style.space(50)
++                radius: Style.space(15)
++                borderSpec: Border.none()
++                fill: "#21ffffff"
+                 hasCursor: index === root.selectedIndex
+                 foreground: root.foreground
+ 
+@@ -375,7 +389,7 @@
+                       text: String(modelData.alias || "")
+                       textFormat: Text.PlainText
+                       color: root.foreground
+-                      font.family: root.fontFamily
++                      font.family: "Noto Sans"
+                       font.pixelSize: Style.font.body
+                       font.weight: Font.DemiBold
+                       elide: Text.ElideRight
+@@ -386,7 +400,7 @@
+                       text: String(modelData.details || modelData.alias || "")
+                       textFormat: Text.PlainText
+                       color: root.dim
+-                      font.family: root.fontFamily
++                      font.family: "Noto Sans"
+                       font.pixelSize: Style.font.bodySmall
+                       elide: Text.ElideRight
+                     }
+@@ -415,11 +429,12 @@
+           Text {
+             visible: root.filteredHosts.length > 0
+             width: parent.width
+-            text: "↑↓ select   Enter connect   Esc close   Right-click icon refreshes"
++            text: "↑↓  Select     ↵  Connect     Esc  Close     Right-click icon to refresh"
+             textFormat: Text.PlainText
+             color: root.dim
+-            font.family: root.fontFamily
+-            font.pixelSize: Style.font.caption
++            font.family: "Noto Sans"
++            font.pixelSize: Style.space(11)
++            wrapMode: Text.WordWrap
+             horizontalAlignment: Text.AlignHCenter
+           }
+         }

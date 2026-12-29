@@ -1,6 +1,24 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file>Performance.qml</file>
+        <file>collect.py</file>
+        <file>icons/performance.svg</file>
+        <file>DiskMap.qml</file>
+        <file>StorePage.qml</file>
+        <file>package-zh.json</file>
+        <file>icons/apps.svg</file>
+        <file>icons/cleanup.svg</file>
+        <file>icons/disk.svg</file>
+        <file>icons/duplicates.svg</file>
+        <file>icons/files.svg</file>
+        <file>icons/health.svg</file>
+        <file>icons/overview.svg</file>
+        <file>icons/privacy.svg</file>
+        <file>icons/settings.svg</file>
+        <file>icons/startup.svg</file>
+        <file>icons/store.svg</file>
+        <file>icons/updates.svg</file>
         <file alias="LineIcon.qml">LineIcon.qml</file>
         <file alias="CacheRow.qml">CacheRow.qml</file>
         <file alias="ThreeScene.qml">ThreeScene.qml</file>

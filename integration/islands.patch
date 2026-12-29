@@ -1,0 +1,36 @@
+--- a/stillpilot.islands/Bar.qml
++++ b/stillpilot.islands/Bar.qml
+@@ -733,6 +733,25 @@
+     }, Qt.size(grabWidth, grabHeight))
+   }
+ 
++  Component { id: sheetComponent; BarSheet {} }
++
++  function dressPopouts(owner) {
++    if (!owner || owner.moduleName === "stillpilot.manager") return
++    // Clock and workspace layouts load their panel inside a host widget.
++    const children = Array.from(owner.data || [])
++    for (const child of children.slice()) {
++      if (child?.item?.hostWidget === owner)
++        children.push(...Array.from(child.item.data || []))
++    }
++    for (const panel of children) {
++      if (!panel || !("fittedContentHeight" in panel) || !("anchorItem" in panel)) continue
++      const card = panel.contentItem?.[0]?.parent?.parent
++      if (!card || !("borderSpec" in card) || !("shown" in card)) continue
++      if (Array.from(card.children).some(c => c.objectName === "sweepBarSheet")) continue
++      sheetComponent.createObject(card, {card: card, popup: panel})
++    }
++  }
++
+   function requestPopout(owner) {
+     if (activePopout === owner) return
+     if (activePopout) {
+@@ -740,6 +759,7 @@
+       else if ("close" in activePopout) activePopout.close()
+     }
+     activePopout = owner
++    dressPopouts(owner)
+   }
+ 
+   function releasePopout(owner) {

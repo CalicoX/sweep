@@ -9,10 +9,12 @@ ApplicationWindow {
     height: 780
     minimumWidth: 420
     minimumHeight: 520
-    visible: true
+    property bool backgroundStart: false
+    visible: !backgroundStart
     title: qsTr("Manager")
     font.family: Qt.application.font.family
-    color: win.bgCanvas
+    color: "transparent"
+    background: null
 
     Material.theme: Material.Dark
     Material.accent: win.titanium
@@ -21,16 +23,15 @@ ApplicationWindow {
 
     readonly property bool compactMode: win.width < 972
     property bool mobileMenuOpen: false
-    property int scrollTick: 0
     onCompactModeChanged: if (!compactMode) mobileMenuOpen = false
 
     readonly property color bgCanvas: "#1d1e20"
     readonly property string grainTile: "qrc:/grain.pgm"
     readonly property real grainOpacity: backend.grainStrength * 0.60
     readonly property color cardTint: "#2b2c2f"
-    readonly property color cardDark: Qt.alpha(cardTint, backend.glassOpacity)
-    readonly property color cardDarkRaised: Qt.rgba(58/255, 59/255, 63/255, Math.min(0.92, backend.glassOpacity + 0.14))
-    readonly property color cardInset: Qt.rgba(17/255, 18/255, 20/255, Math.min(0.86, backend.glassOpacity + 0.08))
+    readonly property color cardDark: cardTint
+    readonly property color cardDarkRaised: "#38393d"
+    readonly property color cardInset: "#191a1d"
     readonly property color lineDark: Qt.rgba(1, 1, 1, 0.14)
     readonly property color lineStrong: Qt.rgba(1, 1, 1, 0.26)
     readonly property color titanium: "#F4F4F5"
@@ -52,6 +53,10 @@ ApplicationWindow {
     onMonitorPageChanged: backend.setMonitorPage(monitorPage)
     property string previewId: "cleanup"
     property string appSearchQuery: ""
+    property bool showProtected: false
+    readonly property int ordinaryCount: backend.installedApps.filter(app => app.removable).length
+    readonly property bool storePage: currentPage === "store"
+    readonly property bool diskPage: currentPage === "disk"
     readonly property bool updatesPage: currentPage === "updates"
     readonly property string updateSummary: {
         const u = backend.updates
@@ -62,10 +67,26 @@ ApplicationWindow {
         return u.pending ? qsTr("%n updates", "", u.pending) : qsTr("Up to date")
     }
     onClosing: function(event) {
-        if (backend.updates.upgrading) {
+        if (backend.store.installing) {
+            event.accepted = false
+            win.navigateTo("store")
+        } else if (backend.updates.upgrading) {
             event.accepted = false
             win.navigateTo("updates")
+        } else {
+            event.accepted = false
+            win.hide()
         }
+    }
+    function quitManager() {
+        if (!backend.runningCommand && !backend.cleaning) Qt.exit(0)
+    }
+    function activateManager(performance) {
+        if (performance) navigateTo("performance")
+        if (visibility === Window.Minimized) showNormal()
+        else show()
+        raise()
+        requestActivate()
     }
     readonly property bool cleanupPage: currentPage === "cleanup"
     readonly property bool cacheBusy: backend.scanning || backend.cleaning || backend.runningCommand
@@ -108,18 +129,48 @@ ApplicationWindow {
     property string pendingPrivacyName: ""
     property string pendingMaintId: ""
     property string pendingMaintLabel: ""
-    property string pendingUninstallPkg: ""
+    property var pendingApp: ({})
+    function appSource(source) {
+        if (source === "Local") return qsTr("Local app")
+        if (source === "Web") return qsTr("Web app")
+        if (source === "Shortcut") return qsTr("Launcher only")
+        return source || ""
+    }
+    function appSummary(app) {
+        if (app.source === "Web") return qsTr("Opens in the browser")
+        if (app.source === "Shortcut") return qsTr("Only the launcher is managed") + " · " + app.description
+        if (app.zh && translator.language.startsWith("zh")) return app.zh
+        return app.description || app.name
+    }
+    function removalMessage(app) {
+        if (!app.name) return ""
+        if (app.source === "pacman") {
+            const warning = app.optional ? "\n\n" + qsTr("Other apps use this package for optional features. Those features may stop working.") : ""
+            return qsTr("Uninstall only \"%1\"? Dependencies and personal settings will be kept.").arg(app.name) + warning
+        }
+        const note = app.source === "Web" ? qsTr("Only the Web app launcher will be moved to Trash. Browser data is kept.")
+            : app.source === "Shortcut" ? qsTr("Only the shortcut will be moved to Trash. The original program is kept.")
+            : qsTr("The following items, including any data inside the listed folders, will be moved to Trash.")
+        return app.name + " · " + appSource(app.source) + "\n" + note + "\n\n" + app.paths.join("\n")
+    }
 
+    readonly property bool softwarePage: storePage || currentPage === "apps" || updatesPage
+    readonly property var softwareItems: [
+        { id: "store",      label: qsTr("App Store") },
+        { id: "apps",       label: qsTr("Uninstaller") },
+        { id: "updates",    label: qsTr("Software updates") }
+    ]
     readonly property var navItems: [
-        { id: "overview",   icon: "󰓅", label: qsTr("Overview") },
-        { id: "cleanup",    icon: "󰃢", label: qsTr("Cleanup") },
-        { id: "duplicates", icon: "󰆏", label: qsTr("Duplicates") },
-        { id: "files",      icon: "󰋊", label: qsTr("Large Files") },
-        { id: "apps",       icon: "󰏖", label: qsTr("Uninstaller") },
-        { id: "updates",    icon: "󰚰", label: qsTr("Software updates") },
-        { id: "startup",    icon: "󰐥", label: qsTr("Startup") },
-        { id: "privacy",    icon: "󰒃", label: qsTr("Privacy") },
-        { id: "health",     icon: "󰍛", label: qsTr("Health") }
+        { id: "overview",   label: qsTr("Overview") },
+        { id: "performance", label: qsTr("Performance") },
+        { id: "cleanup",    label: qsTr("Cleanup") },
+        { id: "disk",       label: qsTr("Disk Analysis") },
+        { id: "duplicates", label: qsTr("Duplicates") },
+        { id: "files",      label: qsTr("Large Files") },
+        { id: "software",   label: qsTr("Software Management") },
+        { id: "startup",    label: qsTr("Startup") },
+        { id: "privacy",    label: qsTr("Privacy") },
+        { id: "health",     label: qsTr("Health") }
     ]
 
     // Keep scan results live when switching language without rerunning a scan.
@@ -139,17 +190,26 @@ ApplicationWindow {
     })
 
     function pageTitle(id) {
+        for (const tab of softwareItems) if (tab.id === id) return tab.label
         for (let i = 0; i < navItems.length; ++i)
             if (navItems[i].id === id) return navItems[i].label
         return qsTr("Manager")
     }
 
     function navigateTo(id) {
+        if (id === "software") id = "store"
+        if (id === "apps" && currentPage !== "apps") {
+            showProtected = false
+            appSearchQuery = ""
+        }
+        if (currentPage !== id) pageEntrance.restart()
         currentPage = id
+        if (diskPage && !backend.diskMap.path) backend.analyzeDisk("")
         mobileMenuOpen = false
         if (typeof mainScroll !== "undefined" && mainScroll)
             mainScroll.resetScroll()
-        if (id === "startup") backend.refreshStartup()
+        if (storePage) backend.store.refresh()
+        else if (id === "startup") backend.refreshStartup()
         else if (id === "apps") backend.refreshApps()
         else if (id === "privacy") backend.refreshPrivacy()
     }
@@ -157,18 +217,18 @@ ApplicationWindow {
     function stepPage(delta) {
         let idx = 0
         for (let i = 0; i < navItems.length; ++i)
-            if (navItems[i].id === currentPage) { idx = i; break }
+            if (navItems[i].id === (softwarePage ? "software" : currentPage)) { idx = i; break }
         navigateTo(navItems[Math.max(0, Math.min(navItems.length - 1, idx + delta))].id)
     }
 
     function filteredApps() {
         const q = appSearchQuery.trim().toLowerCase()
         const apps = backend.installedApps
-        if (q.length === 0) return apps
         const out = []
         for (let i = 0; i < apps.length; ++i) {
             const a = apps[i]
-            if (a.name.toLowerCase().indexOf(q) >= 0 || a.description.toLowerCase().indexOf(q) >= 0)
+            if (a.removable === showProtected) continue
+            if ([a.name, a.description, a.zh, appSource(a.source)].some(v => v && v.toLowerCase().includes(q)))
                 out.push(a)
         }
         return out
@@ -309,6 +369,7 @@ ApplicationWindow {
 
     Shortcut { sequence: "Space"; enabled: !cleanConfirmDialog.visible && !(activeFocusItem instanceof AbstractButton); onActivated: if (!win.typingFocus) {
         if (win.updatesPage) backend.checkSystemUpdates()
+        else if (win.diskPage || win.storePage) win.refreshCurrent()
         else if (win.currentPage === "files") backend.scanLargeFiles()
         else if (win.currentPage === "duplicates") backend.scanDuplicates()
         else backend.startScan()
@@ -317,73 +378,35 @@ ApplicationWindow {
     Shortcut { sequence: "K"; enabled: !cleanConfirmDialog.visible; onActivated: if (!win.typingFocus) win.stepPage(-1) }
     function refreshCurrent() {
         if (updatesPage) backend.checkSystemUpdates()
+        else if (storePage) backend.store.refresh()
+        else if (diskPage) backend.analyzeDisk(backend.diskMap.relative || "")
         else backend.refreshHealth()
     }
     Shortcut { sequence: "R"; onActivated: if (!win.typingFocus) win.refreshCurrent() }
+    Shortcut {
+        sequence: "Ctrl+B"
+        enabled: !win.compactMode && !settingsPopup.visible && !helpPopup.visible && !cleanConfirmDialog.visible && !splitter.pressed
+        onActivated: backend.sidebarCollapsed = !backend.sidebarCollapsed
+    }
     Shortcut { sequence: "Ctrl+R"; onActivated: win.refreshCurrent() }
     Shortcut { sequence: "Ctrl+,"; enabled: !cleanConfirmDialog.visible; onActivated: settingsPopup.opened ? settingsPopup.close() : settingsPopup.open() }
     Shortcut { sequence: "?"; enabled: !cleanConfirmDialog.visible; onActivated: if (!win.typingFocus) { helpPopup.opened ? helpPopup.close() : helpPopup.open() } }
-    Shortcut { sequence: "Q"; onActivated: if (!win.typingFocus) win.close() }
+    Shortcut { sequence: "Q"; onActivated: if (!win.typingFocus) win.quitManager() }
+    Shortcut { sequence: "Ctrl+Q"; onActivated: win.quitManager() }
 
-    // Only the tint varies by purpose. Every card follows the same glass setting.
     component BentoCard: Rectangle {
-        id: glassCard
-        property bool glassBackdrop: true
-        property color glassTint: win.cardTint
-        readonly property color glassFill: Qt.alpha(glassTint, backend.glassOpacity)
+        id: card
         radius: 20
-        color: "transparent"
+        color: win.cardTint
         border.color: win.lineDark
         border.width: 1
         clip: true
 
-        ShaderEffect {
-            id: glassSlice
-            anchors.fill: parent
-            z: -3
-            visible: glassCard.glassBackdrop && !!reducedBackdrop.sourceItem
-            opacity: backend.glassOpacity
-            property var source: reducedBackdrop
-            property real corner: glassCard.radius
-            property size cardSize: Qt.size(width, height)
-            property rect region: Qt.rect(0, 0, 1, 1)
-            fragmentShader: "qrc:/frost.frag.qsb"
-
-            function syncRect() {
-                if (!visible || !rootCanvas.width || !rootCanvas.height) return
-                const p = mapToItem(rootCanvas, 0, 0)
-                region = Qt.rect(p.x / rootCanvas.width, p.y / rootCanvas.height,
-                                 width / rootCanvas.width, height / rootCanvas.height)
-            }
-            onVisibleChanged: if (visible) Qt.callLater(syncRect)
-            Component.onCompleted: Qt.callLater(syncRect)
-        }
-        Connections {
-            target: win
-            enabled: glassSlice.visible
-            function onScrollTickChanged() { glassSlice.syncRect() }
-            function onWidthChanged() { glassSlice.syncRect() }
-            function onHeightChanged() { glassSlice.syncRect() }
-            function onCurrentPageChanged() { Qt.callLater(glassSlice.syncRect) }
-        }
-        onXChanged: glassSlice.syncRect()
-        onYChanged: glassSlice.syncRect()
-        onWidthChanged: glassSlice.syncRect()
-        onHeightChanged: glassSlice.syncRect()
-
-        // Smoked frosted glass body fill OVER the blurred backdrop
-        Rectangle {
-            anchors.fill: parent
-            z: -2
-            radius: glassCard.radius
-            color: glassCard.glassFill
-        }
-
-        // Frosted glass tint & top-down light sheen
+        // Subtle highlight on the solid card.
         Rectangle {
             anchors.fill: parent
             z: -1
-            radius: glassCard.radius
+            radius: card.radius
             gradient: Gradient {
                 GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.075) }
                 GradientStop { position: 0.4; color: Qt.rgba(1, 1, 1, 0.018) }
@@ -440,7 +463,10 @@ ApplicationWindow {
             width: results.width
             height: Math.min(results.height, mainScroll.height + results.rowHeight * 2)
             y: {
-                const offset = mainScroll.contentItem.contentY - results.mapToItem(mainScroll.contentItem, 0, 0).y
+                // Map to the scrolling content, not the Flickable viewport,
+                // which has already applied contentY.
+                const flick = mainScroll.contentItem
+                const offset = flick.contentY - results.mapToItem(flick.contentItem, 0, 0).y
                 return Math.max(0, Math.min(results.height - height, offset - results.rowHeight))
             }
             contentY: y
@@ -476,6 +502,8 @@ ApplicationWindow {
     component PillButton: Button {
         id: pb
         property string caption: ""
+        scale: down ? 0.95 : hovered && enabled ? 1.025 : 1
+        Behavior on scale { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
         text: caption
         HoverHandler { cursorShape: pb.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
         property color fill: win.titanium
@@ -526,6 +554,28 @@ ApplicationWindow {
             color: parent.ink
             font.pixelSize: 10
             font.weight: Font.Medium
+        }
+    }
+
+    component NavigationIcon: Item {
+        id: artwork
+        required property string name
+        property bool selected: false
+        property real saturation: selected ? 1 : 0
+        implicitWidth: 24
+        implicitHeight: implicitWidth
+        Behavior on saturation { NumberAnimation { duration: 185; easing.type: Easing.OutCubic } }
+        Image {
+            anchors.fill: parent
+            source: "image://navigation/gray/" + artwork.name
+            mipmap: true
+            opacity: 1 - artwork.saturation
+        }
+        Image {
+            anchors.fill: parent
+            source: "image://navigation/" + artwork.name
+            mipmap: true
+            opacity: artwork.saturation
         }
     }
 
@@ -759,29 +809,14 @@ ApplicationWindow {
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
 
-        Graphite {
+        // Only the navigation column exposes the desktop behind the window.
+        Rectangle {
             id: pageBackground
+            objectName: "pageBackground"
             anchors.fill: parent
+            anchors.leftMargin: win.compactMode ? 0 : sidebar.width
             z: -1
-            // Keep the texture stationary and at its native scale on resize.
-            Image {
-                anchors.fill: parent
-                source: win.grainTile
-                fillMode: Image.Tile
-                smooth: false
-                opacity: win.grainOpacity
-            }
-        }
-
-        // Share a single softened backdrop across the glass surfaces.
-        ShaderEffectSource {
-            id: reducedBackdrop
-            anchors.fill: parent
-            visible: false
-            sourceItem: GraphicsInfo.api !== GraphicsInfo.Software ? pageBackground : null
-            textureSize: Qt.size(Math.ceil(width / 4), Math.ceil(height / 4))
-            smooth: true
-            mipmap: true
+            color: win.bgCanvas
         }
 
         component Brand: RowLayout {
@@ -802,19 +837,34 @@ ApplicationWindow {
             }
         }
 
-        component Utilities: RowLayout {
-            spacing: 10
+        component Utilities: Item {
+            id: tools
+            property real fold: 0
+            // Rotate the row into a column without the buttons crossing.
+            readonly property real dx: 46 * Math.cos(fold * Math.PI / 2)
+            readonly property real dy: 42 * Math.sin(fold * Math.PI / 2)
+            implicitWidth: Math.round(36 + 2 * dx)
+            implicitHeight: Math.round(36 + 2 * dy)
             CircleIconBtn {
                 glyph: ""
                 tip: qsTr("Refresh")
                 onPressed: win.refreshCurrent()
             }
             CircleIconBtn {
-                glyph: "⚙"
+                x: tools.dx
+                y: tools.dy
+                NavigationIcon {
+                    anchors.centerIn: parent
+                    name: "settings"
+                    selected: settingsPopup.visible
+                    implicitWidth: 20
+                }
                 tip: qsTr("Settings")
                 onPressed: settingsPopup.opened ? settingsPopup.close() : settingsPopup.open()
             }
             CircleIconBtn {
+                x: 2 * tools.dx
+                y: 2 * tools.dy
                 glyph: "?"
                 tip: qsTr("Shortcuts")
                 onPressed: helpPopup.opened ? helpPopup.close() : helpPopup.open()
@@ -833,28 +883,126 @@ ApplicationWindow {
             }
         }
 
-        Rectangle {
+        Item {
             id: sidebar
             objectName: "sidebar"
             z: 2
             anchors.left: parent.left
             anchors.top: parent.top
             anchors.bottom: parent.bottom
-            anchors.margins: 16
-            width: 176
+            readonly property int maxWidth: win.compactMode ? backend.sidebarMax
+                    : Math.max(backend.sidebarMin, Math.min(backend.sidebarMax, win.width - 780))
+            readonly property int expandedWidth: Math.min(maxWidth, splitter.dragWidth >= 0 ? splitter.dragWidth : backend.sidebarWidth)
+            readonly property bool collapsed: !win.compactMode && backend.sidebarCollapsed
+            // Drive all moving parts from one fraction. Resizing the expanded
+            // pane still tracks the pointer directly without animation lag.
+            property real fold: collapsed ? 1 : 0
+            Behavior on fold {
+                enabled: !win.compactMode
+                NumberAnimation { duration: 330; easing.type: Easing.InOutCubic }
+            }
+            readonly property real labelOpacity: Math.max(0, 1 - fold * 2.2)
+            width: Math.round(expandedWidth + (68 - expandedWidth) * fold)
             visible: !win.compactMode || win.mobileMenuOpen
-            radius: 23
-            color: Qt.alpha("#202124", win.compactMode ? .98 : backend.glassOpacity)
-            border.color: win.lineDark
+            clip: true
+
+            // The narrow drawer overlays app content, so blur a local sample.
+            // On desktop the compositor sees the window's actual alpha instead.
+            ShaderEffectSource {
+                id: drawerSource
+                visible: false
+                sourceItem: win.mobileMenuOpen && GraphicsInfo.api !== GraphicsInfo.Software ? contentLayout : null
+                sourceRect: Qt.rect(0, -contentLayout.y, sidebar.width, sidebar.height)
+                textureSize: Qt.size(Math.ceil(sidebar.width / 4), Math.ceil(sidebar.height / 4))
+                smooth: true
+                mipmap: true
+            }
+            ShaderEffect {
+                visible: !!drawerSource.sourceItem
+                anchors.fill: parent
+                property var source: drawerSource
+                property real corner: 0
+                property size cardSize: Qt.size(width, height)
+                property rect region: Qt.rect(0, 0, 1, 1)
+                fragmentShader: "qrc:/frost.frag.qsb"
+            }
+            Rectangle {
+                anchors.fill: parent
+                color: Qt.alpha("#17191e", win.compactMode ? Math.max(.88, backend.glassOpacity) : backend.glassOpacity)
+            }
+            Rectangle {
+                anchors.fill: parent
+                gradient: Gradient {
+                    GradientStop { position: 0; color: "#10dce9ff" }
+                    GradientStop { position: 0.55; color: "#030c1420" }
+                    GradientStop { position: 1; color: "#18101622" }
+                }
+            }
+            Image {
+                anchors.fill: parent
+                source: win.grainTile
+                fillMode: Image.Tile
+                smooth: false
+                opacity: win.grainOpacity
+            }
             MouseArea { anchors.fill: parent }
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 10
-                spacing: 6
-                Brand {
-                    Layout.leftMargin: 11
-                    Layout.topMargin: 12
-                    Layout.bottomMargin: 12
+                spacing: 6 - 3 * sidebar.fold
+                Item {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 50
+                    Brand {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 11
+                        anchors.verticalCenter: parent.verticalCenter
+                        opacity: win.compactMode ? 1 : Math.min(sidebar.labelOpacity, Math.max(0, (toggleSidebar.x - x - width + 6) / 12))
+                        visible: opacity > 0
+                    }
+                    AbstractButton {
+                        id: toggleSidebar
+                        objectName: "sidebarToggle"
+                        visible: !win.compactMode
+                        width: 34; height: 34
+                        anchors.right: parent.right
+                        anchors.rightMargin: 3 + 4 * sidebar.fold
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: sidebar.collapsed ? qsTr("Expand sidebar") : qsTr("Collapse sidebar")
+                        hoverEnabled: true
+                        onClicked: backend.sidebarCollapsed = !backend.sidebarCollapsed
+                        scale: down ? .90 : 1
+                        Behavior on scale { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                        background: Rectangle {
+                            radius: 10
+                            color: toggleSidebar.hovered ? "#20ffffff" : "transparent"
+                            border.color: toggleSidebar.visualFocus ? win.ice : "transparent"
+                            Behavior on color { ColorAnimation { duration: 140 } }
+                        }
+                        contentItem: Item {
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 19; height: 16; radius: 4
+                                color: "transparent"
+                                border.color: toggleSidebar.hovered ? win.textLight : win.textSecondary
+                                Rectangle { x: 6; y: 1; width: 1; height: 14; color: parent.border.color }
+                                Text {
+                                    x: 7; width: 11
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    horizontalAlignment: Text.AlignHCenter
+                                    text: ""
+                                    font.family: "JetBrainsMono Nerd Font"
+                                    font.pixelSize: 11
+                                    rotation: 180 * sidebar.fold
+                                    color: parent.border.color
+                                }
+                            }
+                        }
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        ToolTip.visible: hovered && (sidebar.fold === 0 || sidebar.fold === 1)
+                        ToolTip.delay: 450
+                        ToolTip.text: text + "  ·  Ctrl+B"
+                    }
                 }
                 Rectangle {
                     Layout.fillWidth: true
@@ -868,10 +1016,35 @@ ApplicationWindow {
                         id: navButton
                         required property var modelData
                         objectName: "nav-" + modelData.id
-                        readonly property bool selected: win.currentPage === modelData.id
+                        readonly property bool selected: (win.softwarePage ? "software" : win.currentPage) === modelData.id
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Math.min(44, (sidebar.height - 160) / win.navItems.length)
+                        Layout.preferredHeight: Math.min(44, (sidebar.height - 210 - 42 * sidebar.fold) / win.navItems.length)
+                        Layout.minimumWidth: 0
+                        readonly property bool showName: sidebar.fold === 1 && hovered && !settingsPopup.visible && !helpPopup.visible
+                        ToolTip {
+                            objectName: "navTip-" + navButton.modelData.id
+                            x: navButton.width + 18
+                            y: (navButton.height - height) / 2
+                            visible: navButton.showName
+                            delay: 180
+                            text: navButton.text
+                            padding: 9
+                            background: Rectangle {
+                                color: "#373a41"
+                                border.color: win.lineDark
+                                radius: 9
+                            }
+                            contentItem: Text {
+                                text: navButton.text
+                                color: win.textLight
+                                font.family: Qt.application.font.family
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                            }
+                        }
                         hoverEnabled: true
+                        scale: down ? 0.965 : 1
+                        Behavior on scale { NumberAnimation { duration: 190; easing.type: Easing.OutCubic } }
                         text: modelData.label
                         onClicked: win.navigateTo(modelData.id)
                         background: Rectangle {
@@ -880,19 +1053,27 @@ ApplicationWindow {
                             border.color: navButton.visualFocus ? win.ice : "transparent"
                             Behavior on color { ColorAnimation { duration: 120 } }
                         }
-                        contentItem: RowLayout {
-                            spacing: 10
-                            Text {
-                                Layout.leftMargin: 12
-                                Layout.preferredWidth: 20
-                                horizontalAlignment: Text.AlignHCenter
-                                text: navButton.modelData.icon
-                                font.family: "JetBrainsMono Nerd Font"
-                                font.pixelSize: 17
-                                color: navButton.selected ? win.textDark : win.textSecondary
+                        contentItem: Item {
+                            clip: true
+                            NavigationIcon {
+                                objectName: "navIcon-" + navButton.modelData.id
+                                name: navButton.modelData.id === "software" ? "store" : navButton.modelData.id
+                                selected: navButton.selected
+                                width: Math.min(26, parent.height - 3)
+                                height: width
+                                x: Math.round(22 + 2 * sidebar.fold - width / 2)
+                                anchors.verticalCenter: parent.verticalCenter
+                                opacity: selected || navButton.hovered ? 1 : .84
+                                scale: selected ? 1.06 : navButton.hovered ? 1.03 : .96
+                                Behavior on opacity { NumberAnimation { duration: 140 } }
+                                Behavior on scale { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
                             }
                             Text {
-                                Layout.fillWidth: true
+                                x: 42 + 6 * sidebar.fold
+                                width: sidebar.expandedWidth - 66
+                                anchors.verticalCenter: parent.verticalCenter
+                                opacity: sidebar.labelOpacity
+                                visible: opacity > 0
                                 text: navButton.text
                                 font.pixelSize: 13
                                 font.weight: navButton.selected ? Font.DemiBold : Font.Medium
@@ -905,10 +1086,59 @@ ApplicationWindow {
                 }
                 Item { Layout.fillHeight: true }
                 Utilities {
+                    fold: sidebar.fold
                     visible: !win.compactMode
                     Layout.alignment: Qt.AlignHCenter
                     Layout.bottomMargin: 6
                 }
+            }
+        }
+        MouseArea {
+            id: splitter
+            objectName: "sidebarDivider"
+            z: 3
+            anchors.horizontalCenter: sidebar.right
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            width: 10
+            visible: !win.compactMode
+            enabled: !sidebar.collapsed && sidebar.fold === 0
+            cursorShape: Qt.SplitHCursor
+            hoverEnabled: true
+            preventStealing: true
+            property int dragWidth: -1
+            property real grabOffset: 0
+            onPressed: mouse => {
+                grabOffset = mapToItem(rootCanvas, mouse.x, mouse.y).x - sidebar.width
+            }
+            onPositionChanged: mouse => {
+                if (!pressed) return
+                const x = mapToItem(rootCanvas, mouse.x, mouse.y).x - grabOffset
+                dragWidth = Math.max(backend.sidebarMin, Math.min(sidebar.maxWidth, Math.round(x)))
+            }
+            onReleased: {
+                if (dragWidth >= 0) backend.sidebarWidth = dragWidth
+                dragWidth = -1
+            }
+            onCanceled: dragWidth = -1
+            onDoubleClicked: {
+                dragWidth = -1
+                backend.sidebarWidth = backend.sidebarDefault
+            }
+            Rectangle {
+                anchors.centerIn: parent
+                height: parent.height
+                width: 1
+                color: splitter.pressed ? "#90a6ceff" : splitter.containsMouse ? "#5cffffff" : "#22ffffff"
+                Behavior on color { ColorAnimation { duration: 140 } }
+            }
+            Rectangle {
+                anchors.centerIn: parent
+                width: 3; height: splitter.pressed ? 72 : 42; radius: 1.5
+                color: splitter.pressed ? win.ice : win.textSecondary
+                opacity: splitter.containsMouse || splitter.pressed ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: 150 } }
+                Behavior on height { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
             }
         }
         Shortcut {
@@ -918,8 +1148,8 @@ ApplicationWindow {
         }
 
         ColumnLayout {
-            anchors.fill: parent
-            anchors.leftMargin: win.compactMode ? 0 : sidebar.width + 16
+            id: contentLayout
+            anchors.fill: pageBackground
             anchors.topMargin: 16
             spacing: 16
             RowLayout {
@@ -937,6 +1167,59 @@ ApplicationWindow {
                 Brand {}
                 Item { Layout.fillWidth: true }
                 Utilities {}
+            }
+
+            RowLayout {
+                visible: win.softwarePage
+                Layout.fillWidth: true
+                Layout.leftMargin: win.compactMode ? 14 : 26
+                Layout.rightMargin: win.compactMode ? 14 : 26
+                spacing: 6
+                Repeater {
+                    model: win.softwareItems
+                    AbstractButton {
+                        id: softwareTab
+                        required property var modelData
+                        objectName: "software-" + modelData.id
+                        readonly property bool selected: win.currentPage === modelData.id
+                        text: modelData.label
+                        Layout.preferredWidth: win.compactMode ? 1 : Math.max(126, tabName.implicitWidth + 60)
+                        Layout.fillWidth: win.compactMode
+                        Layout.minimumWidth: 0
+                        implicitHeight: 40
+                        hoverEnabled: true
+                        onClicked: if (!selected) win.navigateTo(modelData.id)
+                        background: Rectangle {
+                            radius: 12
+                            color: softwareTab.selected ? win.titanium : softwareTab.hovered ? win.cardDarkRaised : win.cardDark
+                            border.color: softwareTab.visualFocus ? win.ice : "transparent"
+                        }
+                        contentItem: Item {
+                            Row {
+                                anchors.centerIn: parent
+                                spacing: 6
+                                NavigationIcon {
+                                    width: 20; height: 20
+                                    name: softwareTab.modelData.id
+                                    selected: softwareTab.selected
+                                }
+                                Text {
+                                    id: tabName
+                                    width: Math.min(implicitWidth, Math.max(0, softwareTab.width - 34))
+                                    height: 20
+                                    verticalAlignment: Text.AlignVCenter
+                                    elide: Text.ElideRight
+                                    text: softwareTab.text
+                                    color: softwareTab.selected ? win.textDark : win.textLight
+                                    font.pixelSize: 13
+                                    font.weight: Font.DemiBold
+                                }
+                            }
+                        }
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    }
+                }
+                Item { visible: !win.compactMode; Layout.fillWidth: true }
             }
 
             // ==================== SCROLLABLE BODY ====================
@@ -1003,6 +1286,12 @@ ApplicationWindow {
                 WheelHandler {
                     acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                     onWheel: function(event) {
+                        const list = win.storePage ? storeLoader.item?.categoryList : diskLoader.item?.directoryList
+                        if (list && list.contentHeight > list.height &&
+                                list.contains(list.mapFromItem(mainScroll, event.x, event.y))) {
+                            event.accepted = false
+                            return
+                        }
                         mainScroll.scrollByWheel(event.angleDelta.y, event.pixelDelta.y)
                         event.accepted = true
                     }
@@ -1043,17 +1332,18 @@ ApplicationWindow {
                     }
                 }
 
-                Connections {
-                    target: mainScroll.contentItem
-                    function onContentYChanged() { win.scrollTick++ }
-                }
-
                 Item {
                     width: mainScroll.width
                     implicitHeight: bodyCol.implicitHeight + 34
 
                     ColumnLayout {
                         id: bodyCol
+                        ParallelAnimation {
+                            id: pageEntrance
+                            NumberAnimation { target: bodyCol; property: "opacity"; from: 0.45; to: 1; duration: 210; easing.type: Easing.OutCubic }
+                            NumberAnimation { target: pageOffset; property: "y"; from: 9; to: 0; duration: 300; easing.type: Easing.OutQuart }
+                        }
+                        transform: Translate { id: pageOffset }
                         anchors.top: parent.top
                         anchors.left: parent.left
                         anchors.right: parent.right
@@ -1069,7 +1359,7 @@ ApplicationWindow {
                             rowSpacing: 12
 
                             ColumnLayout {
-                                Layout.fillWidth: win.cleanupPage || win.updatesPage
+                                Layout.fillWidth: win.cleanupPage || win.updatesPage || win.diskPage || win.storePage
                                 spacing: 3
                                 Text {
                                     text: win.currentPage === "overview" ? qsTr("System Optimizer") : win.pageTitle(win.currentPage)
@@ -1090,6 +1380,12 @@ ApplicationWindow {
                                         if (win.updatesPage)
                                             return !backend.updates.checking && backend.updates.checkedAt
                                                 ? qsTr("%1  ·  Last checked at %2").arg(win.updateSummary).arg(backend.updates.checkedAt) : win.updateSummary
+                                        if (win.storePage)
+                                            return backend.store.installing ? qsTr("Installing %1…").arg(backend.store.installing)
+                                                : qsTr("Arch Linux · core & extra · %1 packages").arg(backend.store.count)
+                                        if (win.currentPage === "performance") return backend.performance.cpu?.model || backend.cpuModel
+                                        if (win.diskPage)
+                                            return qsTr("Home folder · Logical sizes · Click a folder to explore")
                                         if (win.currentPage === "cleanup")
                                             return backend.statusText && !backend.statusIsError ? backend.statusText : qsTr("Scanning only measures space. Nothing is deleted until you confirm.")
                                         if (win.currentPage === "duplicates")
@@ -1193,6 +1489,19 @@ ApplicationWindow {
                                     onClicked: backend.checkSystemUpdates()
                                 }
 
+                                PillButton {
+                                    visible: win.storePage
+                                    enabled: !backend.store.loading && !backend.runningCommand
+                                    caption: backend.store.loading ? qsTr("Loading…") : qsTr("Refresh")
+                                    fill: win.cardDarkRaised; hoverFill: "#393c44"; ink: win.textLight; strokeColor: win.lineStrong
+                                    onClicked: backend.store.refresh()
+                                }
+                                PillButton {
+                                    visible: win.diskPage
+                                    caption: backend.analyzingDisk ? qsTr("Cancel") : qsTr("Scan again")
+                                    onClicked: backend.analyzingDisk ? backend.cancelDiskAnalysis() : win.refreshCurrent()
+                                }
+
                                 // Duplicates control
                                 PillButton {
                                     visible: win.currentPage === "duplicates"
@@ -1235,9 +1544,32 @@ ApplicationWindow {
                             }
                         }
 
+                        Loader {
+                            id: storeLoader
+                            active: win.storePage
+                            visible: active
+                            Layout.fillWidth: true
+                            source: "StorePage.qml"
+                            onLoaded: item.scroll = mainScroll
+                        }
+                        Loader {
+                            id: diskLoader
+                            active: win.diskPage
+                            visible: active
+                            Layout.fillWidth: true
+                            source: "DiskMap.qml"
+                        }
+
+                        Loader {
+                            active: win.currentPage === "performance"
+                            visible: active
+                            Layout.fillWidth: true
+                            source: "Performance.qml"
+                        }
+
                         // Native 3D viewport for monitoring and cleanup modules.
                         GridLayout {
-                            visible: !win.updatesPage
+                            visible: !win.softwarePage && !win.diskPage && win.currentPage !== "performance"
                             Layout.fillWidth: true
                             columns: win.cleanupPage ? 2 : win.compactMode ? 1 : 2
                             columnSpacing: 16
@@ -1282,12 +1614,12 @@ ApplicationWindow {
                                         Loader {
                                             id: threeLoader
                                             anchors.fill: parent
-                                            active: !win.updatesPage && GraphicsInfo.api === GraphicsInfo.OpenGL
+                                            active: win.visible && !win.softwarePage && !win.diskPage && win.currentPage !== "performance" && GraphicsInfo.api === GraphicsInfo.OpenGL
                                             visible: item !== null && !item.failed
                                             source: "qrc:/ThreeScene.qml"
                                             readonly property bool inViewport: {
                                                 const scroll = mainScroll.contentItem.contentY
-                                                const top = mapToItem(mainScroll.contentItem, 0, 0).y
+                                                const top = mapToItem(mainScroll.contentItem.contentItem, 0, 0).y
                                                 return top + height > scroll && top < scroll + mainScroll.height
                                             }
                                             onLoaded: {
@@ -1324,7 +1656,7 @@ ApplicationWindow {
                                 Layout.fillHeight: true
                                 implicitHeight: Math.max(win.width < 720 ? 98 : 172, advice.implicitHeight + (win.width < 720 ? 26 : 36))
                                 objectName: "cleanupAdvice"
-                                glassTint: win.keepSelected ? "#3b3026" : win.hasPreviews && !win.networkSelected ? "#1e3630" : "#253342"
+                                color: win.keepSelected ? "#3b3026" : win.hasPreviews && !win.networkSelected ? "#1e3630" : "#253342"
                                 ColumnLayout {
                                     id: advice
                                     anchors.left: parent.left
@@ -1463,9 +1795,9 @@ ApplicationWindow {
 
                                             Repeater {
                                                 model: [
-                                                    { id: "cleanup",    icon: "󰃢", label: qsTr("Cleanup"),     accent: win.amber },
-                                                    { id: "duplicates", icon: "󰆏", label: qsTr("Duplicates"),  accent: win.ice },
-                                                    { id: "files",      icon: "󰋊", label: qsTr("Large Files"), accent: win.emerald }
+                                                    { id: "cleanup",    label: qsTr("Cleanup") },
+                                                    { id: "duplicates", label: qsTr("Duplicates") },
+                                                    { id: "files",      label: qsTr("Large Files") }
                                                 ]
                                                 Rectangle {
                                                     id: qTile
@@ -1481,11 +1813,10 @@ ApplicationWindow {
                                                         anchors.fill: parent
                                                         anchors.margins: 10
                                                         spacing: 2
-                                                        Text {
-                                                            text: qTile.modelData.icon
-                                                            font.family: "JetBrainsMono Nerd Font"
-                                                            font.pixelSize: 15
-                                                            color: qMouse.containsMouse ? qTile.modelData.accent : win.textSecondary
+                                                        NavigationIcon {
+                                                            name: qTile.modelData.id
+                                                            implicitWidth: 22
+                                                            selected: qMouse.pressed
                                                         }
                                                         Item { Layout.fillHeight: true }
                                                         Text {
@@ -1652,11 +1983,11 @@ ApplicationWindow {
                                             spacing: 4
                                             Repeater {
                                                 model: [
-                                                    { id: "cleanup",    icon: "󰃢", label: qsTr("Cleanup"),     meta: backend.hasScanned ? backend.formatSize(backend.totalReclaimableBytes) : qsTr("Caches") },
-                                                    { id: "duplicates", icon: "󰆏", label: qsTr("Duplicates"),  meta: qsTr("%1 groups").arg(backend.duplicateGroupCount) },
-                                                    { id: "apps",       icon: "󰏖", label: qsTr("Uninstaller"), meta: qsTr("%1 pkgs").arg(backend.installedApps.length) },
-                                                    { id: "startup",    icon: "󰐥", label: qsTr("Startup"),     meta: qsTr("%1 items").arg(backend.startupItems.length) },
-                                                    { id: "privacy",    icon: "󰒃", label: qsTr("Privacy"),     meta: qsTr("Clipboard") }
+                                                    { id: "cleanup",    label: qsTr("Cleanup"),     meta: backend.hasScanned ? backend.formatSize(backend.totalReclaimableBytes) : qsTr("Caches") },
+                                                    { id: "duplicates", label: qsTr("Duplicates"),  meta: qsTr("%1 groups").arg(backend.duplicateGroupCount) },
+                                                    { id: "apps",       label: qsTr("Uninstaller"), meta: qsTr("%1 pkgs").arg(backend.installedApps.length) },
+                                                    { id: "startup",    label: qsTr("Startup"),     meta: qsTr("%1 items").arg(backend.startupItems.length) },
+                                                    { id: "privacy",    label: qsTr("Privacy"),     meta: qsTr("Clipboard") }
                                                 ]
 
                                                 Rectangle {
@@ -1677,11 +2008,10 @@ ApplicationWindow {
                                                         anchors.leftMargin: 12
                                                         anchors.rightMargin: 10
                                                         spacing: 9
-                                                        Text {
-                                                            text: navPreviewRow.modelData.icon
-                                                            font.family: "JetBrainsMono Nerd Font"
-                                                            font.pixelSize: 13
-                                                            color: navPreviewRow.active ? win.titanium : win.textDim
+                                                        NavigationIcon {
+                                                            name: navPreviewRow.modelData.id
+                                                            implicitWidth: 20
+                                                            selected: navPreviewRow.active
                                                         }
                                                         Text {
                                                             Layout.fillWidth: true
@@ -2003,7 +2333,7 @@ ApplicationWindow {
                                         required property int index
                                         readonly property var source: backend.updates.sources[index]
                                         readonly property bool system: source.id === "system"
-                                        readonly property bool error: ["failed", "error", "denied", "remaining"].includes(source.state)
+                                        readonly property bool error: ["failed", "error", "remaining"].includes(source.state)
                                         readonly property bool busy: ["installing", "checking"].includes(source.state)
                                         readonly property bool locked: system && !busy && !source.authorized && source.items.length > 0
                                         readonly property color tint: error ? "#ffa09e" : locked ? "#f4c37e" : system ? "#95caff" : "#79e7be"
@@ -2012,7 +2342,7 @@ ApplicationWindow {
                                         Layout.preferredWidth: 380
                                         implicitHeight: updateInfo.implicitHeight + 40
                                         objectName: "updateCard-" + source.id
-                                        glassTint: system ? "#233141" : "#1c352f"
+                                        color: system ? "#233141" : "#1c352f"
 
                                         ColumnLayout {
                                             id: updateInfo
@@ -2061,7 +2391,6 @@ ApplicationWindow {
                                                     if (s.state === "checking") return s.installed ? qsTr("Verifying versions…") : qsTr("Checking…")
                                                     if (s.state === "error") return qsTr("Check failed")
                                                     if (s.state === "failed") return qsTr("Upgrade failed")
-                                                    if (s.state === "denied") return qsTr("Authorization expired")
                                                     if (s.state === "remaining") return qsTr("Updates still available")
                                                     if (s.state === "current") return s.installed ? qsTr("Upgrade complete") : qsTr("Up to date")
                                                     return qsTr("%n updates", "", s.items.length)
@@ -2082,7 +2411,7 @@ ApplicationWindow {
                                                     if (s.state === "error") return qsTr("Could not get the update list. Check the connection and try again.")
                                                     if (s.state === "installing") return qsTr("Keep Manager open. Versions will be checked when the upgrade finishes.")
                                                     if (s.state === "checking" || s.state === "idle") return qsTr("Checking available versions without installing anything.")
-                                                    if (updateCard.locked) return qsTr("Passwordless system updates are unavailable. Copy the command to update in a terminal with authorization.")
+                                                    if (updateCard.locked) return qsTr("Authorize in the terminal to upgrade Omarchy. Save your work first. The update may remove orphan packages and restart your browser.")
                                                     if (updateCard.system) return s.items.length ? qsTr("Full Omarchy update. May remove orphan packages and restart your browser. Save your work first.")
                                                         : qsTr("No newer repository packages were found.")
                                                     return s.id === "mise" ? qsTr("Updates installed global tools within your configured versions. Keeps older versions and leaves project settings alone.")
@@ -2103,28 +2432,15 @@ ApplicationWindow {
                                                     indeterminate: visible
                                                     Material.accent: updateCard.tint
                                                 }
-                                                Text {
-                                                    visible: updateCard.locked
-                                                    Layout.fillWidth: true
-                                                    text: "omarchy update"; color: "#c2d9f6"; font.family: "monospace"; font.pixelSize: 12
-                                                    elide: Text.ElideRight
-                                                }
                                                 PillButton {
-                                                    objectName: "copyUpdate"
-                                                    visible: updateCard.locked
-                                                    caption: qsTr("Copy command")
-                                                    fill: "#20ffffff"; hoverFill: "#30ffffff"; ink: win.textLight; strokeColor: win.lineStrong
-                                                    onClicked: backend.copyCommand("omarchy update")
-                                                }
-                                                PillButton {
-                                                    visible: updateCard.error && !updateCard.locked
+                                                    visible: updateCard.error
                                                     caption: qsTr("Check again")
                                                     enabled: !backend.updates.checking && !win.cacheBusy
                                                     onClicked: backend.checkSystemUpdates()
                                                 }
                                                 PillButton {
                                                     objectName: "upgrade-" + updateCard.source.id
-                                                    visible: updateCard.source.state === "ready" && updateCard.source.authorized
+                                                    visible: updateCard.source.state === "ready"
                                                     enabled: visible && !backend.updates.checking && !win.cacheBusy
                                                     caption: updateCard.system ? qsTr("Upgrade system") : qsTr("Upgrade all")
                                                     fill: updateCard.tint
@@ -2450,7 +2766,7 @@ ApplicationWindow {
                                             visible: dupRow.isHeader
                                             text: dupRow.modelData.hash || ""
                                             color: win.textSecondary
-                                            font.family: "JetBrainsMono Nerd Font"
+                                            font.family: Qt.application.font.family
                                             font.pixelSize: 11
                                         }
                                         GhostActionBtn {
@@ -2531,6 +2847,22 @@ ApplicationWindow {
                             visible: win.currentPage === "apps"
                             Layout.fillWidth: true; spacing: 12
 
+                            MacSegmentedControl {
+                                objectName: "appProtection"
+                                labels: [qsTr("Standalone apps") + "  " + win.ordinaryCount, qsTr("Protected") + "  " + (backend.installedApps.length - win.ordinaryCount)]
+                                currentIndex: win.showProtected ? 1 : 0
+                                onActivated: index => { win.showProtected = index === 1; win.appSearchQuery = "" }
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                color: win.textSecondary
+                                font.pixelSize: 13
+                                text: win.showProtected
+                                    ? qsTr("System components, dependencies and unverified packages are read-only.")
+                                    : qsTr("Review the source and removal details before confirming. Personal settings are not cleaned separately.")
+                            }
+
                             Rectangle {
                                 Layout.fillWidth: true
                                 implicitHeight: 40
@@ -2555,7 +2887,7 @@ ApplicationWindow {
                                         clip: true
                                         Text {
                                             anchors.verticalCenter: parent.verticalCenter
-                                            text: qsTr("Filter installed packages...")
+                                            text: qsTr("Search by app name, source or purpose")
                                             color: win.textDim
                                             font.pixelSize: 12
                                             visible: !appSearchInput.text
@@ -2574,7 +2906,7 @@ ApplicationWindow {
                             ResultCard {
                                 objectName: "appsResults"
                                 rows: win.currentPage === "apps" ? win.filteredApps() : []
-                                emptyText: qsTr("No matching packages found.")
+                                emptyText: qsTr("No matching apps.")
                                 rowDelegate: Rectangle {
                                     id: appRow; required property var modelData; required property int index
                                     width: ListView.view.width; height: ListView.view.rowHeight
@@ -2584,21 +2916,29 @@ ApplicationWindow {
                                         anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 14; spacing: 10
                                         ColumnLayout {
                                             Layout.fillWidth: true; spacing: 2
-                                            Text { text: appRow.modelData.name + (appRow.modelData.residueCount > 0 ? "  · " + qsTr("%1 config/cache dirs").arg(appRow.modelData.residueCount) : ""); color: win.textLight; font.pixelSize: 13; font.weight: Font.Medium; elide: Text.ElideRight; Layout.fillWidth: true }
-                                            Text { text: appRow.modelData.description || appRow.modelData.uninstallCommand; color: win.textDim; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                            Text { textFormat: Text.PlainText; text: appRow.modelData.name + (appRow.modelData.residueCount > 0 ? "  · " + qsTr("%1 config/cache dirs").arg(appRow.modelData.residueCount) : ""); color: win.textLight; font.pixelSize: 13; font.weight: Font.Medium; elide: Text.ElideRight; Layout.fillWidth: true }
+                                            Text { textFormat: Text.PlainText; text: win.appSummary(appRow.modelData); color: win.textSecondary; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
                                         }
                                         DataChip {
-                                            visible: appRow.modelData.sizeBytes > 0
+                                            label: win.appSource(appRow.modelData.source)
+                                            ink: win.textSecondary
+                                            bg: win.cardDarkRaised
+                                            stroke: win.lineDark
+                                        }
+                                        DataChip {
+                                            visible: appRow.modelData.sizeBytes > 0 && appRow.width > 490
                                             label: appRow.modelData.sizeText
                                             ink: win.ice
                                             bg: Qt.rgba(104/255, 181/255, 255/255, 0.12)
                                             stroke: Qt.rgba(104/255, 181/255, 255/255, 0.28)
                                         }
                                         GhostActionBtn {
-                                            caption: qsTr("Uninstall")
+                                            visible: appRow.modelData.removable
+                                            enabled: !win.cacheBusy
+                                            caption: appRow.modelData.source === "Shortcut" ? qsTr("Remove shortcut") : qsTr("Uninstall")
                                             destructive: true
                                             onClicked: {
-                                                win.pendingUninstallPkg = appRow.modelData.name
+                                                win.pendingApp = appRow.modelData
                                                 uninstallConfirmDialog.open()
                                             }
                                         }
@@ -2791,7 +3131,7 @@ ApplicationWindow {
                                                 RowLayout {
                                                     anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10; spacing: 8
                                                     DataChip { label: modelData.proto; ink: win.emerald }
-                                                    Text { text: modelData.address; color: win.textLight; font.family: "JetBrainsMono Nerd Font"; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                    Text { text: modelData.address; color: win.textLight; font.family: Qt.application.font.family; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
                                                     Text { text: modelData.process; color: win.textDim; font.pixelSize: 11; elide: Text.ElideRight }
                                                 }
                                             }
@@ -2897,15 +3237,15 @@ ApplicationWindow {
         // Floating toast pill
         Rectangle {
             visible: backend.statusText.length > 0 && (!win.cleanupPage || backend.statusIsError)
-            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.horizontalCenter: pageBackground.horizontalCenter
             anchors.bottom: parent.bottom
             anchors.bottomMargin: cleanupBar.visible ? cleanupBar.height + 34 : 22
-            implicitWidth: Math.min(parent.width - 36, toastLabel.implicitWidth + 36)
+            implicitWidth: Math.min(pageBackground.width - 36, toastLabel.implicitWidth + 36)
             implicitHeight: Math.max(36, toastLabel.implicitHeight + 18)
             radius: 18
             color: backend.statusIsError ? "#692a35" : win.titanium
             Text {
-                id: toastLabel; anchors.centerIn: parent; width: parent.width - 32; horizontalAlignment: Text.AlignHCenter; text: backend.statusText
+                id: toastLabel; textFormat: Text.PlainText; anchors.centerIn: parent; width: parent.width - 32; horizontalAlignment: Text.AlignHCenter; text: backend.statusText
                 color: backend.statusIsError ? "#ffffff" : win.textDark
                 font.pixelSize: 12; font.weight: Font.Medium; wrapMode: Text.Wrap
             }
@@ -2943,7 +3283,7 @@ ApplicationWindow {
         width: Math.min(640, win.width - 32)
         height: Math.min(win.height - 36, reviewLayout.implicitHeight + topPadding + bottomPadding)
         Overlay.modal: ModalBackdrop {}
-        background: BentoCard { glassBackdrop: false; radius: 22; border.color: win.lineStrong }
+        background: BentoCard { radius: 22; border.color: win.lineStrong }
         onAboutToShow: {
             riskConsent.checked = false
             reviewScroll.contentItem.contentY = 0
@@ -3081,12 +3421,26 @@ ApplicationWindow {
     }
     ConfirmationDialog {
         id: uninstallConfirmDialog
-        title: qsTr("Uninstall Package")
-        message: qsTr("Uninstall \"%1\" and its unused dependencies?").arg(win.pendingUninstallPkg)
-        onAccepted: {
-            if (win.pendingUninstallPkg.length > 0) backend.uninstallPackage(win.pendingUninstallPkg)
-            win.pendingUninstallPkg = ""
+        implicitHeight: Math.min(win.height - 48, Math.max(232, reviewText.implicitHeight + 162))
+        implicitWidth: Math.min(550, win.width - 32)
+        title: qsTr("Review removal")
+        actionLabel: win.pendingApp.source === "pacman" ? qsTr("Uninstall") : qsTr("Move to Trash")
+        message: win.removalMessage(win.pendingApp)
+        contentItem: ScrollView {
+            clip: true
+            contentWidth: availableWidth
+            Text {
+                id: reviewText
+                width: Math.max(100, uninstallConfirmDialog.implicitWidth - 60)
+                text: uninstallConfirmDialog.message
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: win.textLight
+                font.pixelSize: 13
+            }
         }
+        onAccepted: if (win.pendingApp.id) backend.uninstallPackage(win.pendingApp.id)
+        onClosed: win.pendingApp = ({})
     }
 
     // Created by the overlay only while a modal is open. Capture the page
@@ -3127,7 +3481,7 @@ ApplicationWindow {
         height: Math.min(win.height - 32, settingsColumn.implicitHeight + topPadding + bottomPadding)
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         Overlay.modal: ModalBackdrop { objectName: "settingsBackdrop" }
-        background: BentoCard { glassBackdrop: false; border.color: win.lineStrong }
+        background: BentoCard { border.color: win.lineStrong }
         contentItem: ScrollView {
             id: settingsScroll
             contentWidth: availableWidth
@@ -3193,12 +3547,13 @@ ApplicationWindow {
                                 ctx.drawImage(win.grainTile, 0, 0)
                             }
                         }
-                        BentoCard {
+                        Rectangle {
                             anchors.centerIn: parent
                             width: parent.width - 32
                             height: Math.min(width, 86)
                             radius: 15
-                            glassBackdrop: false
+                            color: Qt.alpha("#17191e", backend.glassOpacity)
+                            border.color: win.lineDark
                             Image {
                                 anchors.centerIn: parent
                                 source: "qrc:/sweep.svg"
@@ -3212,7 +3567,7 @@ ApplicationWindow {
                         spacing: 4
                         RowLayout {
                             Layout.fillWidth: true
-                            Text { id: grainLabel; text: qsTr("Grain strength"); color: win.textLight; font.pixelSize: 13; Layout.fillWidth: true }
+                            Text { id: grainLabel; text: qsTr("Sidebar grain"); color: win.textLight; font.pixelSize: 13; Layout.fillWidth: true }
                             Text { text: Math.round(backend.grainStrength * 100) + "%"; color: win.textSecondary; font.pixelSize: 12 }
                         }
                         Slider {
@@ -3225,7 +3580,7 @@ ApplicationWindow {
                         }
                         RowLayout {
                             Layout.fillWidth: true
-                            Text { id: glassLabel; text: qsTr("Glass Opacity"); color: win.textLight; font.pixelSize: 13; Layout.fillWidth: true }
+                            Text { id: glassLabel; text: qsTr("Sidebar opacity"); color: win.textLight; font.pixelSize: 13; Layout.fillWidth: true }
                             Text { text: Math.round(backend.glassOpacity * 100) + "%"; color: win.textSecondary; font.pixelSize: 12 }
                         }
                         Slider {
@@ -3273,7 +3628,7 @@ ApplicationWindow {
         id: helpPopup; objectName: "help"; anchors.centerIn: Overlay.overlay; modal: true; focus: true; padding: 22
         width: Math.min(370, win.width - 36); closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         Overlay.modal: ModalBackdrop {}
-        background: BentoCard { glassBackdrop: false; border.color: win.lineStrong }
+        background: BentoCard { border.color: win.lineStrong }
         contentItem: ColumnLayout {
             LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
             LayoutMirroring.childrenInherit: true
@@ -3282,6 +3637,7 @@ ApplicationWindow {
             Repeater {
                 model: [
                     { k: "Space", v: qsTr("Start scan or check for updates") },
+                    { k: "Ctrl+B", v: qsTr("Toggle sidebar") },
                     { k: "J / K", v: qsTr("Next / previous section") },
                     { k: "R / Ctrl+R", v: qsTr("Refresh health or check for updates") },
                     { k: "?", v: qsTr("Show or hide the shortcuts") },

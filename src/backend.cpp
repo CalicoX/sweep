@@ -1,4 +1,7 @@
 #include "backend.h"
+#include "localapps.h"
+#include <QFutureWatcher>
+#include <QtConcurrentRun>
 
 #include <QClipboard>
 #include <QCryptographicHash>
@@ -172,6 +175,14 @@ bool removeReviewedFile(int homeFd, const QByteArray &prefix, const CacheFile &f
 Backend::Backend(const QString &homeOverride, QObject *parent)
     : QObject(parent), m_homeDir(homeOverride.isEmpty() ? QDir::homePath() : homeOverride), m_updates(m_homeDir) {
     connect(&m_updates, &SoftwareUpdates::changed, this, &Backend::stateChanged);
+    connect(&m_store, &AppStore::installingChanged, this, &Backend::stateChanged);
+    connect(&m_store, &AppStore::finished, this, [this](const QString &message, bool error) {
+        setStatus(message, error);
+        if (!error) {
+            refreshApps();
+            refreshHealth();
+        }
+    });
     m_statusTimer.setSingleShot(true);
     m_statusTimer.setInterval(4500);
     connect(&m_statusTimer, &QTimer::timeout, this, &Backend::clearStatus);
@@ -210,6 +221,23 @@ void Backend::setUiLanguage(const QString &language) {
     m_uiLanguage = language;
     saveSettings();
     emit uiLanguageChanged(language);
+}
+
+void Backend::setSidebarCollapsed(bool collapsed) {
+    if (m_sidebarCollapsed == collapsed)
+        return;
+    m_sidebarCollapsed = collapsed;
+    saveSettings();
+    emit settingsChanged();
+}
+
+void Backend::setSidebarWidth(int width) {
+    const int clamped = qBound(sidebarMin(), width, sidebarMax());
+    if (m_sidebarWidth == clamped)
+        return;
+    m_sidebarWidth = clamped;
+    saveSettings();
+    emit settingsChanged();
 }
 
 void Backend::setGlassOpacity(double value) {
@@ -276,6 +304,8 @@ void Backend::loadSettings() {
     const QString language = obj.value("uiLanguage").toString();
     if (language == "zh-CN" || language == "en")
         m_uiLanguage = language;
+    m_sidebarCollapsed = obj.value("sidebarCollapsed").toBool(false);
+    m_sidebarWidth = qBound(sidebarMin(), obj.value("sidebarWidth").toInt(sidebarDefault()), sidebarMax());
     if (obj.contains("glassOpacity"))
         m_glassOpacity = qBound(0.28, obj.value("glassOpacity").toDouble(0.56), 0.85);
     if (obj.contains("grainStrength"))
@@ -294,6 +324,8 @@ void Backend::saveSettings() const {
     // Retain unrecognized keys for other versions of Sweep.
     QJsonObject obj = m_savedSettings;
     obj["uiLanguage"] = m_uiLanguage;
+    obj["sidebarCollapsed"] = m_sidebarCollapsed;
+    obj["sidebarWidth"] = m_sidebarWidth;
     obj["glassOpacity"] = m_glassOpacity;
     obj["grainStrength"] = m_grainStrength;
     obj["autoScanMinutes"] = m_autoScanMinutes;
@@ -572,7 +604,8 @@ void Backend::recomputeTotals() {
     emit healthChanged();
 }
 
-void Backend::runShellAsync(const QString &script, std::function<void(int, const QString &)> onDone) {
+void Backend::runShellAsync(const QString &script, std::function<void(int, const QString &)> onDone,
+                            const QStringList &arguments) {
     auto *proc = new QProcess(this);
     auto *timeout = new QTimer(proc);
     timeout->setSingleShot(true);
@@ -588,7 +621,7 @@ void Backend::runShellAsync(const QString &script, std::function<void(int, const
             onDone(status == QProcess::NormalExit ? code : -1, out);
         proc->deleteLater();
     });
-    proc->start("/bin/sh", {"-c", script});
+    proc->start("/bin/sh", QStringList{"-c", script, "sweep"} + arguments);
     timeout->start();
 }
 
@@ -888,6 +921,7 @@ void Backend::setMonitorPage(const QString &page) {
         return;
     const bool resuming = m_monitorPage.isEmpty();
     m_monitorPage = page;
+    if (page == "performance") emit performanceRequested();
     if (!m_periodicMonitoring)
         return;
     if (page.isEmpty()) {
@@ -1086,13 +1120,6 @@ void Backend::terminateProcess(int pid, const QString &name) {
     }
 }
 
-void Backend::copyCommand(const QString &command) {
-    if (QClipboard *cb = QGuiApplication::clipboard()) {
-        cb->setText(command);
-        setStatus(tr("Command copied to clipboard"));
-    }
-}
-
 namespace {
 void runPkexecAsync(QObject *owner, const QStringList &cmdArgs, const QString &polkitReason,
                     std::function<void(int, const QString &)> onDone) {
@@ -1180,30 +1207,116 @@ void Backend::runMaintenance(const QString &actionId, const QString &label) {
     });
 }
 
-void Backend::uninstallPackage(const QString &pkgName) {
+void Backend::installPackage(const QString &name) {
+    if (!runningCommand() && !m_cleaning && !m_reviewingCleanup && !m_scanning && !m_updates.checking())
+        m_store.install(name);
+}
+
+// -Qett excludes mandatory dependencies. Reject system roles and sensitive
+// package contents even if there is a freedesktop launcher for the package.
+QSet<QString> Backend::ordinaryApps(const QString &leafFiles, const QString &root) {
+    static const QRegularExpression reserved(
+        R"(^(base|linux|lib32|systemd|omarchy|libreoffice-still-i18n|fcitx5|ibus|xdg|sddm|gdm|lightdm|kwin|hyprland|plasma|xorg|wayland|nvidia|cups|networkmanager|gnome-keyring|gnome-disk-utility|jdk[0-9]*|cmake|settings|uwsm|sweep|quickshell|aether|omasnap|bluez|pipewire|gparted|pacman|polkit|pam|grub|sudo)(-|$))");
+    static const QRegularExpression privileged(
+        R"(^/(boot/|etc/(pam\.d/|sudoers|systemd/|modprobe\.d/|polkit-1/)|usr/(lib/(modules|firmware|security|systemd/system|udev/rules\.d|sysusers\.d|initcpio|pam\.d)/|share/(wayland-sessions|xsessions)/)))");
+    static const QRegularExpression systemRole(
+        R"((?:^|;)(System|Settings|TerminalEmulator|FileManager|HardwareSettings|Security|DesktopSettings|PackageManager|FileTools|Printing)(?:;|$))");
+    QSet<QString> candidates, protectedPackages;
+    for (const auto &line : leafFiles.split('\n', Qt::SkipEmptyParts)) {
+        const auto name = line.section(' ', 0, 0);
+        if (protectedPackages.contains(name)) continue;
+        const auto path = line.mid(name.size() + 1);
+        if (privileged.match(path).hasMatch() || path.endsWith("-service-install")) {
+            protectedPackages.insert(name);
+            continue;
+        }
+        if (!path.startsWith("/usr/share/applications/") || !path.endsWith(".desktop")
+            || reserved.match(name).hasMatch()) continue;
+        QFile file(root + path);
+        if (!file.open(QIODevice::ReadOnly)) continue;
+        const auto text = QString::fromUtf8(file.read(128*1024)).section("[Desktop Entry]",1,1).section("\n[",0,0);
+        const auto categories = text.section("\nCategories=",1,1).section('\n',0,0);
+        if (systemRole.match(categories).hasMatch()) {
+            protectedPackages.insert(name);
+            continue;
+        }
+        if (text.contains("\nType=Application") && text.contains("\nExec=")
+            && !text.contains("\nHidden=true") && !text.contains("\nNoDisplay=true"))
+            candidates.insert(name);
+    }
+    return candidates.subtract(protectedPackages);
+}
+
+void Backend::uninstallPackage(const QString &id) {
     if (runningCommand() || m_cleaning || m_reviewingCleanup)
         return;
-    static const QRegularExpression validPkg(QStringLiteral("^[a-zA-Z0-9@._+-]+$"));
-    if (!validPkg.match(pkgName).hasMatch())
+    QVariantMap app;
+    for (const auto &value : std::as_const(m_installedApps)) {
+        const auto row = value.toMap();
+        if (row["id"].toString() == id && row["removable"].toBool()) {
+            app = row;
+            break;
+        }
+    }
+    if (app.isEmpty() || id.isEmpty()) {
+        setStatus(tr("Removal blocked. Only verified standalone apps can be removed."), true);
         return;
-
+    }
+    const auto pkgName = app["name"].toString();
+    if (id.startsWith("user:")) {
+        m_runningCommand = true;
+        emit stateChanged();
+        auto *watcher = new QFutureWatcher<bool>(this);
+        connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, pkgName] {
+            const bool ok = watcher->result();
+            watcher->deleteLater();
+            m_runningCommand = false;
+            emit stateChanged();
+            if (ok)
+                setStatus(tr("Moved %1 to Trash").arg(pkgName));
+            else
+                setStatus(tr("Removal incomplete. Check the app files and Trash."), true);
+            refreshApps();
+        });
+        watcher->setFuture(QtConcurrent::run(LocalApps::trash, m_homeDir, app));
+        return;
+    }
+    if (id != "pacman:" + pkgName) return;
     m_runningCommand = true;
     emit stateChanged();
-    setStatus(tr("Uninstalling %1...").arg(pkgName));
-
-    const QStringList args{"pacman", "-Rns", "--noconfirm", pkgName};
-    const QString reason = QStringLiteral("Manager wants to uninstall package ") + pkgName;
-    runPkexecAsync(this, args, reason, [this, pkgName](int code, const QString &) {
-        m_runningCommand = false;
-        emit stateChanged();
-        if (code == 0) {
-            setStatus(tr("Uninstalled %1").arg(pkgName));
+    // Recheck leaf status and the exact transaction after the confirmation.
+    // Pass the name as a positional argument, never as shell source.
+    runShellAsync(R"sh(
+        files=$(/usr/bin/pacman -Qettl -- "$1") || exit 1
+        if [ "$2" = standalone ]; then
+            [ "$(/usr/bin/pacman -Qetq -- "$1")" = "$1" ] || exit 1
+        fi
+        plan=$(/usr/bin/pacman -Rp --print-format '%n' -- "$1") || exit 1
+        [ "$plan" = "$1" ] || exit 1
+        printf '%s\n' "$files"
+    )sh", [this, pkgName](int status, const QString &files) {
+        if (status != 0 || !ordinaryApps(files).contains(pkgName)) {
+            m_runningCommand = false;
+            emit stateChanged();
+            setStatus(tr("Removal blocked. Only verified standalone apps can be removed."), true);
             refreshApps();
-            refreshHealth();
-        } else {
-            setStatus(tr("Could not uninstall %1").arg(pkgName), true);
+            return;
         }
-    });
+        setStatus(tr("Uninstalling %1...").arg(pkgName));
+        const QStringList args{"/usr/bin/pacman", "-R", "--noconfirm", "--", pkgName};
+        runPkexecAsync(this, args, "Manager wants to uninstall package " + pkgName,
+                       [this, pkgName](int code, const QString &) {
+            m_runningCommand = false;
+            emit stateChanged();
+            if (code == 0) {
+                setStatus(tr("Uninstalled %1").arg(pkgName));
+                refreshApps();
+                refreshHealth();
+            } else {
+                setStatus(tr("Could not uninstall %1").arg(pkgName), true);
+            }
+        });
+    }, {pkgName, app["optional"].toBool() ? "optional" : "standalone"});
 }
 
 // ---------- Lemon Modules: Startup, Duplicates, Apps, Privacy ----------
@@ -1490,7 +1603,7 @@ QVariantList Backend::parsePacmanApps(const QString &text, const QString &homeDi
             {"sizeText", formatBytes(sizeBytes)},
             {"description", desc},
             {"residueCount", residueDirs},
-            {"uninstallCommand", "sudo pacman -Rns " + name}
+            {"removable", false}
         });
     }
     std::sort(apps.begin(), apps.end(), [](const QVariant &a, const QVariant &b) {
@@ -1500,17 +1613,52 @@ QVariantList Backend::parsePacmanApps(const QString &text, const QString &homeDi
 }
 
 void Backend::refreshApps() {
+    const auto generation = ++m_appGeneration;
     const QString home = m_homeDir;
-    runShellAsync(
-        "if command -v expac >/dev/null 2>&1; then "
-        "expac -Q '%n\\t%m\\t%d' $(pacman -Qeq 2>/dev/null) 2>/dev/null | head -n 120; "
-        "else pacman -Qeq 2>/dev/null | head -n 120; fi",
-        [this, home](int code, const QString &out) {
-            if (code == 0) {
-                m_installedApps = parsePacmanApps(out, home);
-                emit appsChanged();
-            }
+    runShellAsync(R"sh(
+        explicit=$(/usr/bin/pacman -Qeq) || exit 1
+        names=$( { printf '%s\n' "$explicit"; /usr/bin/pacman -Qoq /usr/share/applications/*.desktop 2>/dev/null; } | /usr/bin/sort -u)
+        if [ -x /usr/bin/expac ]; then
+            /usr/bin/expac -Q '%n\t%m\t%d' $names || exit 1
+        else
+            printf '%s\n' "$names"
+        fi
+        echo '---OPTIONAL---'
+        /usr/bin/pacman -Qetq || exit 1
+        echo '---LEAVES---'
+        /usr/bin/pacman -Qettl || exit 1
+    )sh", [this, home, generation](int code, const QString &out) {
+        if (generation != m_appGeneration) return;
+        auto *watcher = new QFutureWatcher<QVariantList>(this);
+        connect(watcher, &QFutureWatcher<QVariantList>::finished, this, [this, generation, watcher, code] {
+            watcher->deleteLater();
+            if (generation != m_appGeneration) return;
+            if (code != 0) setStatus(tr("Could not verify installed apps."), true);
+            m_installedApps = watcher->result();
+            emit appsChanged();
         });
+        watcher->setFuture(QtConcurrent::run([home, code, out] {
+            auto result = LocalApps::scan(home);
+            if (code != 0 || !out.contains("---LEAVES---\n")) return result;
+            const auto standalone = out.section("---OPTIONAL---\n",1).section("---LEAVES---\n",0,0).split('\n');
+            const auto allowed = ordinaryApps(out.section("---LEAVES---\n",1));
+            const auto packages = parsePacmanApps(out.section("---OPTIONAL---\n",0,0), home);
+            for (const auto &value : packages) {
+                auto app = value.toMap();
+                const auto name = app["name"].toString();
+                app["id"] = "pacman:" + name;
+                app["source"] = "pacman";
+                app["removable"] = allowed.contains(name);
+                app["optional"] = allowed.contains(name) && !standalone.contains(name);
+                app["zh"] = AppStore::chineseDescription(name, app["description"].toString());
+                result.append(app);
+            }
+            std::stable_sort(result.begin(), result.end(), [](const auto &a, const auto &b) {
+                return a.toMap()["sizeBytes"].toLongLong() > b.toMap()["sizeBytes"].toLongLong();
+            });
+            return result;
+        }));
+    });
 }
 
 void Backend::refreshPrivacy() {

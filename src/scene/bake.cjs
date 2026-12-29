@@ -1,7 +1,7 @@
 // Convert the Three.js graph to a read-only Qt resource. Vertex data is shared
 // across scenes. Only the small instance buffer needs runtime updates.
 const { writeFileSync } = require('node:fs');
-const { models, T } = require('./models.cjs');
+const { models } = require('./models.cjs');
 const { modes, backdrop, studio } = models();
 
 const geometry = new Map();

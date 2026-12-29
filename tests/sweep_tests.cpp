@@ -16,11 +16,16 @@
 #include <QRawFont>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QTextLayout>
 #include <QtTest>
+#include <QtTest/qtestwheel.h>
 #include <memory>
 
 #include "backend.h"
+#include "localapps.h"
 #include "sceneitem.h"
+#include "flowitem.h"
+#include "navigationicons.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -181,9 +186,27 @@ class SweepTests : public QObject {
 
 private slots:
     void initTestCase() {
+        QQuickWindow::setDefaultAlphaBuffer(true);
         QQuickStyle::setStyle("Material");
         QGuiApplication::setFont(Theme::interfaceFont());
         qmlRegisterType<SceneItem>("Sweep.Graphics", 1, 0, "SceneView");
+        qmlRegisterType<FlowItem>("Sweep.Graphics", 1, 0, "FlowView");
+    }
+
+    void navigationIconsPreserveAlphaAndColor() {
+        NavigationIcons icons;
+        for (const QString &name : QStringList{"overview", "cleanup", "disk", "duplicates", "files",
+                                               "store", "apps", "updates", "startup", "privacy", "health", "settings"}) {
+            const auto color = icons.requestImage(name, nullptr, {});
+            const auto gray = icons.requestImage("gray/" + name, nullptr, {});
+            QCOMPARE(color.size(), QSize(96,96));
+            QCOMPARE(gray.size(), color.size());
+            QVERIFY(gray.allGray());
+            QVERIFY(!color.allGray());
+            QVERIFY(color.hasAlphaChannel());
+            QCOMPARE(color.createAlphaMask(), gray.createAlphaMask());
+            QVERIFY(qAlpha(color.pixel(0,0)) < 10);
+        }
     }
 
     void formatBytesHandlesUnits() {
@@ -337,6 +360,87 @@ private slots:
         QVERIFY(QFileInfo::exists(root.filePath("Documents/notes")));
     }
 
+    void storeInstallsOnlyCatalogPackages() {
+        QTemporaryDir tools;
+        QVERIFY(tools.isValid());
+        QVERIFY(writeTool(tools, "pacman", R"sh(test "$*" = "-Ss --color never"
+cd "$(dirname "$0")"
+echo 'core/example 1.0 [installed: 0.9]'
+echo '    An installed tool'
+echo 'private/untrusted 1'
+echo '    Not in the store'
+echo 'extra/-bad 1'
+echo '    Invalid option'
+echo 'extra/cancel 2.0'
+echo '    Cancelled app'
+echo 'extra/broken 3.0'
+echo '    Broken app'
+if test -f installed; then echo 'extra/editor 2 [installed]'; else echo 'extra/editor 2'; fi
+echo '    Text processor'
+)sh"));
+        QVERIFY(writeTool(tools, "pkexec", R"sh(cd "$(dirname "$0")"
+echo "$*" >> attempts
+test "$1" = "--disable-internal-agent"
+test "$2" = "$PWD/pacman"
+test "$3 $4 $5" = "-S --needed --noconfirm"
+test "$#" = 6
+case "$6" in
+  extra/cancel) exit 126 ;;
+  extra/broken) echo 'error' >&2; exit 1 ;;
+  extra/editor) touch installed ;;
+  *) exit 99 ;;
+esac
+)sh"));
+        AppStore store(tools.path());
+        QSignalSpy done(&store, &AppStore::finished);
+        store.refresh();
+        QTRY_VERIFY(!store.loading());
+        QCOMPARE(store.count(), 4);
+        QCOMPARE(store.search("", {}).size(), store.count());
+        QCOMPARE(store.categoryItems("utilities").size(), 4);
+        const auto matches = store.search("PROCESSOR", {});
+        QCOMPARE(matches, QStringList{"editor"});
+        for (auto name : {"example", "untrusted", "-bad", "editor; touch foo", "extra/editor"})
+            store.install(name);
+        QVERIFY(store.installing().isEmpty());
+        for (auto name : {"cancel", "broken", "editor"}) {
+            store.install(name);
+            QCOMPARE(store.installing(), QString(name));
+            store.install("editor");
+            QTRY_VERIFY(store.installing().isEmpty() && !store.loading());
+            QCOMPARE(done.size(), 1);
+            QCOMPARE(done.takeFirst().at(1).toBool(), QString(name) != "editor");
+        }
+        QCOMPARE(lines(tools.filePath("attempts")), 3);
+        const auto picks = store.search("", {"editor"});
+        QVERIFY(store.details(picks.first())["installed"].toBool());
+        AppStore missing(tools.filePath("missing"));
+        missing.refresh();
+        QTRY_VERIFY(!missing.loading());
+        QCOMPARE(missing.count(), 0);
+    }
+
+    void interactiveUpgradeVerifiesAfterTerminalExits() {
+        QTemporaryDir tools;
+        QVERIFY(writeTool(tools, "checkupdates", "test ! -e done || exit 2\necho 'sample 1 -> 2'\n"));
+        QVERIFY(writeTool(tools, "omarchy", R"sh(test "$*" = "update -y"
+sleep 0.4
+touch done
+)sh"));
+        QVERIFY(writeTool(tools, "xdg-terminal-exec", R"sh(shift
+"$@" &
+)sh"));
+        SoftwareUpdates updates(tools.path(), tools.path());
+        updates.refresh();
+        QTRY_VERIFY(!updates.checking());
+        QCOMPARE(updates.pending(), 1);
+        updates.upgrade("system");
+        QVERIFY(updates.upgrading());
+        QTRY_VERIFY(!updates.upgrading() && !updates.checking());
+        QCOMPARE(updates.pending(), 0);
+        QVERIFY(!updates.failed());
+    }
+
     void upgradeChecksAreNoninteractiveAndFailClosed() {
         QTemporaryDir tools;
         QVERIFY(writeTool(tools, "checkupdates", R"(test "$*" = "--nocolor"
@@ -356,8 +460,17 @@ test -f allowed
         QCOMPARE(updates.pending(), 1);
         QVERIFY(!system()["authorized"].toBool());
         QCOMPARE(system()["items"].toList().first().toMap()["to"].toString(), "2.0-2");
+        QVERIFY(writeTool(tools, "xdg-terminal-exec", R"sh(test "$1" = "--"
+shift
+echo launched >> terminals
+exec "$@"
+)sh"));
+        QVERIFY(!QFileInfo::exists(tools.filePath("terminals")));
         updates.upgrade("system");
-        QVERIFY(!updates.upgrading());
+        updates.upgrade("system");
+        QTRY_VERIFY(!updates.upgrading());
+        QCOMPARE(lines(tools.filePath("terminals")), 1);
+        QCOMPARE(system()["state"].toString(), "failed");
         QVERIFY(write(tools.filePath("allowed"), "yes"));
         updates.refresh();
         QTRY_VERIFY(!updates.checking());
@@ -365,7 +478,8 @@ test -f allowed
         QVERIFY(QFile::remove(tools.filePath("allowed")));
         updates.upgrade("system");
         QTRY_VERIFY(!updates.upgrading());
-        QCOMPARE(system()["state"].toString(), "denied");
+        QCOMPARE(lines(tools.filePath("terminals")), 2);
+        QCOMPARE(system()["state"].toString(), "failed");
         QVERIFY(!QFileInfo::exists(tools.filePath("calls")));
 
         QVERIFY(write(tools.filePath("allowed"), "yes"));
@@ -494,7 +608,74 @@ fi
         QCOMPARE(apps.size(), 2);
         QCOMPARE(apps.at(0).toMap()["name"].toString(), QString("demo"));
         QCOMPARE(apps.at(0).toMap()["residueCount"].toInt(), 2);
-        QCOMPARE(apps.at(0).toMap()["uninstallCommand"].toString(), QString("sudo pacman -Rns demo"));
+        QVERIFY(!apps.at(0).toMap()["removable"].toBool());
+        QVERIFY(QDir(home.path()).mkpath("usr/share/applications"));
+        const QByteArray entry = "[Desktop Entry]\nType=Application\nName=Demo\nExec=demo\nCategories=Graphics;\n";
+        for (auto file : {"blender", "vlc", "fake", "settings"})
+            QVERIFY(write(home.filePath("usr/share/applications/" + QString(file) + ".desktop"), entry));
+        const auto eligible = Backend::ordinaryApps(
+            "blender /usr/share/applications/blender.desktop\n"
+            "linux /usr/share/applications/fake.desktop\n"
+            "unverified /usr/share/applications/tools.desktop\n"
+            "gnome-keyring /usr/share/applications/settings.desktop\n"
+            "vlc /usr/share/applications/vlc.desktop\n"
+            "vlc /usr/lib/systemd/system/example.service\n"
+            "krita /usr/bin/krita\n", home.path());
+        QCOMPARE(eligible, QSet<QString>{"blender"});
+        Backend backend(home.path());
+        backend.uninstallPackage("linux");
+        QVERIFY(!backend.runningCommand());
+        QVERIFY(backend.statusIsError());
+    }
+
+    void desktopSourcesAreSeparatedAndRevalidated() {
+        QTemporaryDir home;
+        const auto launchers = home.filePath(".local/share/applications/");
+        QVERIFY(QDir().mkpath(launchers));
+        QVERIFY(QDir().mkpath(home.filePath("Applications")));
+        QVERIFY(QDir().mkpath(home.filePath(".local/opt/demo")));
+        const auto image = home.filePath("Applications/My App.AppImage");
+        QVERIFY(write(image, QByteArray::fromHex("7f454c460201010041490200")));
+        const auto binary = home.filePath(".local/opt/demo/demo");
+        QVERIFY(write(binary, "test"));
+        QVERIFY(QFile::setPermissions(binary, QFile::ReadOwner | QFile::ExeOwner));
+        auto launch = [&](QString file, QString exec, QString other = {}) {
+            return write(launchers + file + ".desktop", ("[Desktop Entry]\nType=Application\nName=Demo\nExec=" +
+                         exec + "\n" + other).toUtf8());
+        };
+        QVERIFY(launch("app", "\"" + image + "\" %U"));
+        QVERIFY(launch("alias", "\"" + image + "\"", "NoDisplay=true\n"));
+        QVERIFY(launch("demo", binary));
+        QVERIFY(launch("web", "omarchy-launch-webapp https://example.org"));
+        QVERIFY(launch("system", home.filePath(".local/bin/sweep"), "Categories=System;\n"));
+        QVERIFY(launch("project", home.filePath("Development/test/bin/program")));
+        const auto entries = LocalApps::scan(home.path());
+        QCOMPARE(entries.size(), 5);
+        QSet<QString> ids;
+        QVariantMap web;
+        for (const auto &value : entries) {
+            const auto app = value.toMap();
+            ids.insert(app["id"].toString());
+            const auto paths = app["paths"].toStringList();
+            if (app["source"] == "Web") web = app;
+            if (app["source"] == "AppImage") {
+                QCOMPARE(paths.size(), 3);
+                QVERIFY(paths.contains(image));
+            }
+            if (app["source"] == "Local") QVERIFY(paths.contains(home.filePath(".local/opt/demo")));
+            if (paths.contains(launchers + "system.desktop")) QVERIFY(!app["removable"].toBool());
+            QVERIFY(!paths.contains(home.filePath("Development/test/bin/program")));
+        }
+        QCOMPARE(ids.size(), entries.size());
+        QCOMPARE(web["paths"].toStringList(), QStringList{launchers + "web.desktop"});
+        QVERIFY(launch("web", "omarchy-launch-webapp https://example.org/changed"));
+        QVERIFY(!LocalApps::trash(home.path(), web));
+        QVERIFY(QFileInfo::exists(launchers + "web.desktop"));
+    }
+
+    void localizedPackageDescriptions() {
+        QCOMPARE(AppStore::chineseDescription("decoder", "QR code scanner and generator"), QString("扫描和生成二维码"));
+        QVERIFY(AppStore::chineseDescription("decoder", "Changed description").isEmpty());
     }
 
     void themeFallsBack() {
@@ -644,11 +825,20 @@ fi
         QCOMPARE(Backend(home.path()).grainStrength(), 0.0);
         backend.setGrainStrength(2);
         QCOMPARE(backend.grainStrength(), 1.0);
+        QCOMPARE(backend.sidebarWidth(), Backend::sidebarDefault());
+        backend.setSidebarWidth(-1);
+        QCOMPARE(backend.sidebarWidth(), Backend::sidebarMin());
+        backend.setSidebarWidth(4096);
+        QCOMPARE(backend.sidebarWidth(), Backend::sidebarMax());
+        backend.setSidebarWidth(254);
+        backend.setSidebarCollapsed(true);
         backend.setGrainStrength(.37);
         backend.setUiLanguage("en");
         Backend restored(home.path());
         QCOMPARE(restored.glassOpacity(), .84);
         QCOMPARE(restored.grainStrength(), .37);
+        QCOMPARE(restored.sidebarWidth(), 254);
+        QVERIFY(restored.sidebarCollapsed());
         QCOMPARE(restored.uiLanguage(), QString("en"));
         QCOMPARE(readCatalog(path).value("wallpaperPath").toString(), QString("/old/picture.jpg"));
     }
@@ -797,6 +987,47 @@ fi
         QTRY_VERIFY(qAbs(stage->property("turn").toReal()) < .01);
     }
 
+    void diskAnalysisUsesLogicalSizesAndStaysBelowHome() {
+        QTemporaryDir home, outside;
+        QVERIFY(home.isValid() && outside.isValid());
+        QVERIFY(QDir(home.path()).mkpath("photos/.hidden"));
+        QVERIFY(write(home.filePath("photos/.hidden/one.JPG"), "12345678"));
+        QVERIFY(write(home.filePath("photos/two.mp4"), "1234"));
+        QVERIFY(write(home.filePath("notes.txt"), "123"));
+        QVERIFY(write(outside.filePath("other"), "123456789"));
+        QVERIFY(QFile::link(outside.path(), home.filePath("redirect")));
+        Backend backend(home.path());
+        backend.analyzeDisk("");
+        backend.cancelDiskAnalysis();
+        QVERIFY(!backend.analyzingDisk());
+        QVERIFY(backend.diskMap().isEmpty());
+        backend.analyzeDisk("");
+        QTRY_VERIFY(!backend.analyzingDisk());
+        const auto result = backend.diskMap();
+        QCOMPARE(result["bytes"].toLongLong(), 15);
+        QCOMPARE(result["files"].toInt(), 3);
+        const auto rows = result["rows"].toList();
+        QCOMPARE(rows.size(), 2);
+        QCOMPARE(rows.first().toMap()["name"].toString(), "photos");
+        QCOMPARE(rows.first().toMap()["branches"].toList().size(), 2);
+        for (const auto &value : rows) {
+            const auto row = value.toMap();
+            qint64 total = 0;
+            for (const auto &size : row["types"].toList())
+                total += size.toLongLong();
+            QCOMPARE(total, row["bytes"].toLongLong());
+        }
+        QCOMPARE(rows.first().toMap()["types"].toList().at(0).toInt(), 8);
+        backend.analyzeDisk("../");
+        QVERIFY(!backend.analyzingDisk());
+        backend.analyzeDisk("redirect");
+        QTRY_VERIFY(!backend.analyzingDisk());
+        QCOMPARE(backend.diskMap(), result);
+        backend.analyzeDisk("photos/.hidden");
+        QTRY_VERIFY(!backend.analyzingDisk());
+        QCOMPARE(backend.diskMap()["bytes"].toInt(), 8);
+    }
+
     void windowLoadsAndAnswersTheKeyboard() {
         // A temp language and theme, so the test never depends on the desktop's.
         QTemporaryDir dir;
@@ -807,6 +1038,7 @@ fi
         connect(&backend, &Backend::uiLanguageChanged, &translator, &Translator::setLanguageOverride);
 
         QQmlApplicationEngine engine;
+        engine.addImageProvider("navigation", new NavigationIcons);
         connect(&translator, &Translator::changed, &engine, &QQmlApplicationEngine::retranslate);
         QStringList warnings;
         connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
@@ -842,6 +1074,11 @@ fi
         };
         const QPointF topMargin(48, 7);
         QTRY_VERIFY(grainRange(topMargin) > 8);
+        QCOMPARE(grainRange({400, 7}), 0);
+        const auto frame = window->grabWindow();
+        const qreal scale = qreal(frame.width()) / window->width();
+        QVERIFY(frame.pixelColor((topMargin * scale).toPoint()).alpha() < 255);
+        QCOMPARE(frame.pixelColor((QPointF(400, 7) * scale).toPoint()).alpha(), 255);
         backend.setGrainStrength(0);
         QTRY_COMPARE(grainRange(topMargin), 0);
         backend.setGrainStrength(.50);
@@ -863,8 +1100,186 @@ fi
             QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                               target->mapToScene(target->boundingRect().center()).toPoint());
         };
+        QVERIFY(QDir(dir.path()).mkpath("photos"));
+        QVERIFY(write(dir.filePath("photos/one.jpg"), QByteArray(8192, 'a')));
+        auto *divider = item(window->contentItem(), "sidebarDivider");
+        auto *page = item(window->contentItem(), "pageBackground");
+        QVERIFY(divider && page);
+        QCOMPARE(page->property("color").value<QColor>().alpha(), 255);
+        QCOMPARE(sidebar->position(), QPointF(0,0));
+        QCOMPARE(sidebar->height(), window->height());
+        QCOMPARE(page->x(), sidebar->width());
+        const auto dragDivider = [&](int to, int expected) {
+            const QPoint start(sidebar->width(), 303);
+            QTest::mousePress(window, Qt::LeftButton, {}, start);
+            QTest::mouseMove(window, {to, start.y()});
+            QTest::mouseRelease(window, Qt::LeftButton, {}, {to, start.y()});
+            QTRY_COMPARE(sidebar->width(), expected);
+            QCOMPARE(page->x(), sidebar->width());
+            QCOMPARE(backend.sidebarWidth(), expected);
+        };
+        dragDivider(420, Backend::sidebarMax());
+        dragDivider(60, Backend::sidebarMin());
+        dragDivider(257, 257);
+        QCOMPARE(readCatalog(dir.filePath(".config/manager/settings.json"))["sidebarWidth"].toInt(), 257);
+        auto *toggle = item(window->contentItem(), "sidebarToggle");
+        QVERIFY(toggle && toggle->isVisible());
+        click(toggle);
+        QTRY_VERIFY(backend.sidebarCollapsed());
+        QTRY_COMPARE(sidebar->width(), 68);
+        QCOMPARE(page->x(), sidebar->width());
+        QCOMPARE(backend.sidebarWidth(), 257);
+        QVERIFY(!divider->property("enabled").toBool());
+        QTest::mousePress(window, Qt::LeftButton, {}, QPoint(68, 303));
+        QTest::mouseMove(window, QPoint(190, 303));
+        QTest::mouseRelease(window, Qt::LeftButton, {}, QPoint(190, 303));
+        QCOMPARE(backend.sidebarWidth(), 257);
+        QTest::mouseMove(window, cleanup->mapToScene(cleanup->boundingRect().center()).toPoint());
+        auto *tip = cleanup->findChild<QObject *>("navTip-cleanup");
+        QVERIFY(tip);
+        QTRY_VERIFY(tip->property("opened").toBool());
+        QCOMPARE(tip->property("text"), cleanup->property("text"));
         click(cleanup);
         QTRY_COMPARE(window->property("currentPage").toString(), QString("cleanup"));
+        QCOMPARE(sidebar->width(), 68);
+        QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
+        QTRY_COMPARE(sidebar->width(), 257);
+        QTRY_VERIFY(divider->property("enabled").toBool());
+        QVERIFY(!backend.sidebarCollapsed());
+        window->resize(980, 720);
+        QTRY_COMPARE(sidebar->width(), 200);
+        window->resize(1180, 780);
+        QTRY_COMPARE(sidebar->width(), 257);
+        QTest::mouseDClick(window, Qt::LeftButton, {}, QPoint(257, 303));
+        QTRY_COMPARE(sidebar->width(), Backend::sidebarDefault());
+        auto *shop = item(window->contentItem(), "nav-software");
+        QVERIFY(shop);
+        click(shop);
+        QTRY_VERIFY(item(window->contentItem(), "storeSearch"));
+        auto *search = item(window->contentItem(), "storeSearch");
+        search->forceActiveFocus();
+        for (char key : QByteArray("qrjk"))
+            QTest::keyClick(window, key);
+        QCOMPARE(search->property("text").toString(), QString("qrjk"));
+        QCOMPARE(window->property("currentPage").toString(), QString("store"));
+        QTRY_VERIFY(!backend.store()->loading());
+        const auto results = backend.store()->search("a", {});
+        if (results.size() > 100) {
+            auto *grid = item(window->contentItem(), "storeGrid");
+            QVERIFY(grid);
+            auto *viewport = item(window->contentItem(), "mainScroll")->property("contentItem").value<QQuickItem *>();
+            QVERIFY(viewport);
+            search->setProperty("text", "a");
+            QTRY_VERIFY(grid->height() > 3000);
+            QVERIFY(grid->childItems().size() < 80);
+            viewport->setProperty("contentY", viewport->property("contentHeight").toReal() - viewport->height());
+            QTRY_VERIFY(item(grid, "install-" + results.last()));
+            QVERIFY(!item(grid, "install-" + results.first()));
+            search->setProperty("text", "");
+            QTRY_COMPARE(viewport->property("contentY").toReal(), 0.);
+            const auto allPackages = backend.store()->search("", {});
+            QSet<QString> categorized;
+            const auto counts = backend.store()->categoryCounts();
+            for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
+                const auto items = backend.store()->categoryItems(it.key());
+                QCOMPARE(items.size(), it.value().toInt());
+                for (const auto &pkg : items) {
+                    QVERIFY(!categorized.contains(pkg));
+                    categorized.insert(pkg);
+                }
+            }
+            QCOMPARE(categorized.size(), allPackages.size());
+            QTRY_COMPARE(grid->property("total").toInt(), backend.store()->count());
+            click(item(window->contentItem(), "storeCategory1"));
+            QTRY_VERIFY(grid->property("total").toInt() <= 18);
+            click(item(window->contentItem(), "storeCategory0"));
+            QTRY_COMPARE(grid->property("total").toInt(), allPackages.size());
+            QVERIFY(QQuickTest::qWaitForPolish(window));
+            viewport->setProperty("contentY", viewport->property("contentHeight").toReal() - viewport->height());
+            QTRY_VERIFY(item(grid, "install-" + allPackages.last()));
+            auto *tabs = item(window->contentItem(), "storeTabs");
+            QVERIFY(tabs);
+            QTRY_VERIFY(qAbs(tabs->mapToItem(viewport, QPointF()).y()) < 2);
+            click(item(window->contentItem(), "storeCategory2"));
+            QTRY_COMPARE(grid->property("total").toInt(), counts.value("creative").toInt());
+            click(item(window->contentItem(), "storeCategory0"));
+            QTRY_COMPARE(grid->property("total").toInt(), allPackages.size());
+            QVERIFY(grid->childItems().size() < 80);
+            viewport->setProperty("contentY", 0.);
+            QTRY_VERIFY(item(grid, "install-" + allPackages.first()));
+        }
+        click(item(window->contentItem(), "software-apps"));
+        QTRY_COMPARE(window->property("currentPage").toString(), QString("apps"));
+        QVERIFY(!item(window->contentItem(), "storeTabs"));
+        QVERIFY(item(window->contentItem(), "appProtection"));
+        click(item(window->contentItem(), "software-updates"));
+        QTRY_COMPARE(window->property("currentPage").toString(), QString("updates"));
+        auto *disk = item(window->contentItem(), "nav-disk");
+        QVERIFY(disk);
+        click(disk);
+        QTRY_VERIFY(!backend.analyzingDisk());
+        QTRY_VERIFY(item(window->contentItem(), "diskFlows"));
+        auto *flow = qobject_cast<FlowItem *>(item(window->contentItem(), "diskFlows"));
+        QVERIFY(flow);
+        QTRY_VERIFY(flow->width() > 100);
+        QCOMPARE(flow->pick({flow->width()/2, flow->height()/2}), QPointF(0,0));
+        const auto center = flow->mapToScene(flow->boundingRect().center()).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, center);
+        QTRY_COMPARE(flow->property("typeIndex").toInt(), 0);
+        QTest::mouseClick(window, Qt::LeftButton, {}, center);
+        QTRY_COMPARE(flow->property("typeIndex").toInt(), -1);
+        for (const auto name : {"diskTree", "diskRadial"}) {
+            auto *mode = item(window->contentItem(), name);
+            QVERIFY(mode);
+            click(mode);
+            QTRY_VERIFY(item(window->contentItem(), "diskNode0"));
+        }
+        click(item(window->contentItem(), "diskNode0"));
+        QTRY_COMPARE(backend.diskMap()["relative"].toString(), QString("photos"));
+        // A long directory stays scrollable without rebuilding all delegates.
+        for (int i = 1; i <= 71; ++i) {
+            const auto path = QString("folder%1").arg(i);
+            QVERIFY(QDir(dir.path()).mkpath(path));
+            QVERIFY(write(dir.filePath(path + "/data.txt"), QByteArray(i, 'a')));
+        }
+        click(item(window->contentItem(), "diskUp"));
+        QTRY_VERIFY(!backend.analyzingDisk());
+        QCOMPARE(backend.diskMap()["relative"].toString(), QString());
+        click(item(window->contentItem(), "diskFlow"));
+        auto *directory = item(window->contentItem(), "diskEntries");
+        QVERIFY(directory);
+        QTRY_VERIFY(directory->property("count").toInt() >= 72);
+        QVERIFY(QQuickTest::qWaitForPolish(window));
+        const auto mouse = directory->mapToScene(directory->boundingRect().center());
+        QTest::wheelEvent(window, mouse, QPoint(0, -120));
+        QTRY_VERIFY(directory->property("contentY").toReal() > 0);
+        QTRY_VERIFY(!directory->property("moving").toBool());
+        const auto stride = directory->property("stride").toInt();
+        directory->setProperty("contentY", 31. * stride);
+        QTRY_VERIFY(item(directory, "diskEntry32"));
+        QTRY_COMPARE(flow->property("rows").toList(), backend.diskMap()["rows"].toList());
+        click(item(window->contentItem(), "diskZoomIn"));
+        QTRY_COMPARE(flow->property("magnification").toDouble(), 2.);
+        click(item(window->contentItem(), "diskFit"));
+        QTRY_COMPARE(flow->property("magnification").toDouble(), 1.);
+        click(item(window->contentItem(), "diskTree"));
+        auto *chart = item(window->contentItem(), "diskChart");
+        QVERIFY(chart);
+        QTRY_VERIFY(item(chart, "diskNode0"));
+        QVERIFY(directory->property("contentItem").value<QQuickItem *>()->childItems().size() < 32);
+        QVERIFY(QMetaObject::invokeMethod(directory, "positionViewAtEnd"));
+        QTRY_VERIFY(item(directory, "diskEntry71"));
+        QVERIFY(item(chart, "diskNode0"));
+        const auto target = backend.diskMap()["rows"].toList().at(71).toMap()["name"].toString();
+        click(item(directory, "diskEntry71"));
+        QTRY_COMPARE(backend.diskMap()["relative"].toString(), target);
+        QTRY_COMPARE(directory->property("contentY").toReal(), 0.);
+        click(cleanup);
+        QTRY_COMPARE(window->property("currentPage").toString(), QString("cleanup"));
+        QTest::keyClick(window, Qt::Key_K);
+        QTRY_COMPARE(window->property("currentPage").toString(), QString("performance"));
+        QTRY_VERIFY(item(window->contentItem(), "performanceView"));
+        QTRY_VERIFY(item(window->contentItem(), "performanceView")->height() > 300);
         QTest::keyClick(window, Qt::Key_K);
         QTRY_COMPARE(window->property("currentPage").toString(), QString("overview"));
 
@@ -928,6 +1343,14 @@ fi
             const auto raw = QRawFont::fromFont(englishFont, QFontDatabase::Latin);
             QCOMPARE(raw.familyName(), QString("OPPO Sans 4.0"));
             QVERIFY(raw.supportsCharacter('E'));
+            QTextLayout mixed(QStringLiteral("软件商店 Sweep Firefox 123"), englishFont);
+            mixed.beginLayout();
+            mixed.createLine();
+            mixed.endLayout();
+            const auto runs = mixed.glyphRuns();
+            QVERIFY(!runs.isEmpty());
+            for (const auto &run : runs)
+                QCOMPARE(run.rawFont().familyName(), QString("OPPO Sans 4.0"));
         }
         auto *choice = item(window->contentItem(), "languageChoice");
         QVERIFY(choice);
@@ -981,6 +1404,13 @@ fi
             return false;
         };
         QTRY_VERIFY(rowVisible(0));
+        const auto cardY = list->parentItem()->mapToItem(flick, QPointF()).y();
+        for (int first : {12, 50, 75, 30, 5}) {
+            flick->setProperty("contentY", cardY + first * 58.);
+            QTRY_VERIFY(rowVisible(first));
+            QTRY_VERIFY(rowVisible(first + int(flick->height() / 58) - 1));
+            QTRY_VERIFY(list->mapToItem(flick, QPointF()).y() <= 0);
+        }
         flick->setProperty("contentY", flick->property("contentHeight").toReal() - flick->height());
         QTRY_VERIFY(rowVisible(119));
         QVERIFY(rows->childItems().size() < 40);
@@ -1023,14 +1453,13 @@ fi
         auto *yay = item(window->contentItem(), "cache-yay");
         QVERIFY(review && reviewButton && recommended && yay);
         QTRY_VERIFY(yay->width() > 0 && reviewButton->isVisible());
-        // Tinted advice, neutral lists and the sticky footer must respect
-        // both ends of the slider, even after the scan rebuilt the rows.
+        // Sidebar opacity must not bleed into the advice, list or footer.
         for (double opacity : {.28, .84}) {
             backend.setGlassOpacity(opacity);
             for (auto name : {"cleanupAdvice", "cacheResults", "cleanupBar"}) {
                 auto *card = item(window->contentItem(), name);
                 QVERIFY(card && card->isVisible());
-                QVERIFY(qAbs(card->property("glassFill").value<QColor>().alphaF() - opacity) < .001);
+                QCOMPARE(card->property("color").value<QColor>().alpha(), 255);
             }
         }
         click(yay);
@@ -1077,7 +1506,7 @@ fi
         for (auto name : {"updateCard-system", "updateResults"}) {
             auto *card = item(window->contentItem(), name);
             QVERIFY(card);
-            QVERIFY(qAbs(card->property("glassFill").value<QColor>().alphaF() - .35) < .001);
+            QCOMPARE(card->property("color").value<QColor>().alpha(), 255);
         }
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));

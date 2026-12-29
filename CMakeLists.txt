@@ -9,7 +9,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test QuickTest OpenGL ShaderTools)
+find_package(Qt6 REQUIRED COMPONENTS Core Concurrent Gui Network Qml Quick QuickControls2 DBus Test QuickTest OpenGL ShaderTools)
 find_program(NODE_EXECUTABLE NAMES node nodejs REQUIRED)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
@@ -19,7 +19,7 @@ list(REMOVE_ITEM sweep_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(sweep_core STATIC ${sweep_sources})
 target_include_directories(sweep_core PUBLIC src)
 target_link_libraries(sweep_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::OpenGL)
+  Qt6::Core Qt6::Concurrent Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::OpenGL)
 target_compile_options(sweep_core PUBLIC -Wall -Wextra)
 
 # Three.js is only used by this offline asset build. The executable does
@@ -51,6 +51,13 @@ qt_add_shaders(sweep_core frost PREFIX "/" BASE "src"
 
 add_executable(sweep src/main.cpp src/resources.qrc)
 target_link_libraries(sweep PRIVATE sweep_core)
+# Hyprland blurs translucent surfaces itself. Request a region explicitly
+# on compositors that expose the KDE blur protocol.
+find_package(KF6WindowSystem QUIET)
+if(TARGET KF6::WindowSystem)
+  target_link_libraries(sweep PRIVATE KF6::WindowSystem)
+  target_compile_definitions(sweep PRIVATE SWEEP_BLUR_BEHIND)
+endif()
 
 # The tests load the real Main.qml, so they carry the resources too.
 enable_testing()
@@ -66,3 +73,16 @@ install(TARGETS sweep RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/sweep.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/sweep.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/sweep)
+
+install(DIRECTORY integration/stillpilot.manager DESTINATION ${CMAKE_INSTALL_DATADIR}/sweep)
+install(FILES integration/stillpilot.manager/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/sweep RENAME Performance-MIT)
+install(FILES integration/manager-glass.lua DESTINATION ${CMAKE_INSTALL_DATADIR}/sweep)
+# The Quickshell widget runs outside the executable's resource system.
+set(panel_shader "${CMAKE_CURRENT_BINARY_DIR}/generated/lens.frag.qsb")
+add_custom_command(OUTPUT "${panel_shader}"
+  COMMAND Qt6::qsb --glsl "100 es,120,150" -o "${panel_shader}" "${CMAKE_CURRENT_SOURCE_DIR}/integration/lens.frag"
+  DEPENDS integration/lens.frag VERBATIM)
+add_custom_target(manager_lens ALL DEPENDS "${panel_shader}")
+install(FILES "${panel_shader}" DESTINATION ${CMAKE_INSTALL_DATADIR}/sweep/stillpilot.manager)
+install(FILES integration/BarSheet.qml integration/islands.patch integration/omassh.patch
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/sweep/bar)

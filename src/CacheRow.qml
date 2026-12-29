@@ -102,7 +102,7 @@ AbstractButton {
                 textFormat: Text.PlainText
                 text: (row.entry.displayPaths || []).join("\n")
                 color: row.ui.textSecondary
-                font.family: "monospace"
+                font.family: Qt.application.font.family
                 font.pixelSize: 11
                 wrapMode: Text.WrapAnywhere
             }

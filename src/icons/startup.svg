@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2="0.84" y2="1">
+      <stop stop-color="#ffdb90"/>
+      <stop offset=".49" stop-color="#ff9442"/>
+      <stop offset="1" stop-color="#f24949"/>
+    </linearGradient>
+    <radialGradient id="frost" cx=".7" cy=".12" r=".97">
+      <stop stop-color="#f24949" stop-opacity=".92"/>
+      <stop offset=".46" stop-color="#ff9442" stop-opacity=".94"/>
+      <stop offset=".82" stop-color="#ffdb90" stop-opacity=".92"/>
+      <stop offset="1" stop-color="#eef7ff" stop-opacity=".92"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2=".65" y2="1">
+      <stop stop-color="#fff" stop-opacity=".92"/>
+      <stop offset=".55" stop-color="#fff" stop-opacity=".24"/>
+      <stop offset="1" stop-color="#ffdb90" stop-opacity=".52"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2=".9" y2="1">
+      <stop stop-color="#fff" stop-opacity=".67"/>
+      <stop offset=".58" stop-color="#fff" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".48"/>
+    </linearGradient>
+  </defs>
+  <path d="M23 24C15 22 8 28 5 37L19 36L29 46L28 59C38 55 42 48 40 40Z" fill="url(#ink)"/>
+  <path d="M15 33C26 13 40 6 56 6Q59 6 58 10C57 28 48 40 31 49Z" fill="url(#ink)"/>
+  <path d="M15 33C26 13 40 6 56 6Q59 6 58 10C57 28 48 40 31 49Z" fill="url(#shine)" stroke="url(#rim)" stroke-width="1.25"/>
+  <circle cx="41" cy="23" r="6" fill="#fff"/>
+  <path d="M14 42Q4 48 5 59Q17 58 22 50Z" fill="url(#frost)" stroke="url(#rim)" stroke-width="1.25"/>
+</svg>

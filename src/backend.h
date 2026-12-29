@@ -1,7 +1,10 @@
 #pragma once
 
 #include "updates.h"
+#include "appstore.h"
 
+#include <atomic>
+#include <memory>
 #include <QJsonObject>
 #include <QObject>
 #include <QStringList>
@@ -16,6 +19,7 @@
 class Backend : public QObject {
     Q_OBJECT
 
+    Q_PROPERTY(QJsonObject performance MEMBER m_performance NOTIFY performanceChanged)
     Q_PROPERTY(bool scanning READ scanning NOTIFY stateChanged)
     Q_PROPERTY(bool cleaning READ cleaning NOTIFY stateChanged)
     Q_PROPERTY(bool runningCommand READ runningCommand NOTIFY stateChanged)
@@ -31,7 +35,11 @@ class Backend : public QObject {
     Q_PROPERTY(int orphanCount READ orphanCount NOTIFY cleanupChanged)
     Q_PROPERTY(int healthScore READ healthScore NOTIFY healthChanged)
 
+    Q_PROPERTY(QVariantMap diskMap READ diskMap NOTIFY diskMapChanged)
+    Q_PROPERTY(bool analyzingDisk READ analyzingDisk NOTIFY analyzingDiskChanged)
+
     // Large files
+    Q_PROPERTY(QJsonObject performance MEMBER m_performance NOTIFY performanceChanged)
     Q_PROPERTY(bool scanningFiles READ scanningFiles NOTIFY filesChanged)
     Q_PROPERTY(QVariantList largeFiles READ largeFiles NOTIFY filesChanged)
     Q_PROPERTY(qint64 largeFilesThresholdMb READ largeFilesThresholdMb WRITE setLargeFilesThresholdMb NOTIFY filesChanged)
@@ -56,12 +64,18 @@ class Backend : public QObject {
     Q_PROPERTY(QString netUpText READ netUpText NOTIFY healthChanged)
     Q_PROPERTY(QVariantList diskPartitions READ diskPartitions NOTIFY partitionsChanged)
     Q_PROPERTY(QVariantList listeningPorts READ listeningPorts NOTIFY portsChanged)
+    Q_PROPERTY(AppStore *store READ store CONSTANT)
     Q_PROPERTY(SoftwareUpdates *updates READ updates CONSTANT)
     Q_PROPERTY(QVariantList topProcesses READ topProcesses NOTIFY processesChanged)
     Q_PROPERTY(QStringList failedUnits READ failedUnits NOTIFY healthChanged)
 
     // Settings
     Q_PROPERTY(QString uiLanguage READ uiLanguage WRITE setUiLanguage NOTIFY uiLanguageChanged)
+    Q_PROPERTY(bool sidebarCollapsed READ sidebarCollapsed WRITE setSidebarCollapsed NOTIFY settingsChanged)
+    Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY settingsChanged)
+    Q_PROPERTY(int sidebarMin READ sidebarMin CONSTANT)
+    Q_PROPERTY(int sidebarMax READ sidebarMax CONSTANT)
+    Q_PROPERTY(int sidebarDefault READ sidebarDefault CONSTANT)
     Q_PROPERTY(double glassOpacity READ glassOpacity WRITE setGlassOpacity NOTIFY settingsChanged)
     Q_PROPERTY(double grainStrength READ grainStrength WRITE setGrainStrength NOTIFY settingsChanged)
     Q_PROPERTY(int autoScanMinutes READ autoScanMinutes WRITE setAutoScanMinutes NOTIFY settingsChanged)
@@ -69,6 +83,7 @@ class Backend : public QObject {
 
     // Lemon modules: Startup Items, Duplicates, Uninstaller, Privacy
     Q_PROPERTY(QVariantList startupItems READ startupItems NOTIFY startupChanged)
+    Q_PROPERTY(QJsonObject performance MEMBER m_performance NOTIFY performanceChanged)
     Q_PROPERTY(bool scanningDuplicates READ scanningDuplicates NOTIFY duplicatesChanged)
     Q_PROPERTY(QVariantList duplicateGroups READ duplicateGroups NOTIFY duplicatesChanged)
     Q_PROPERTY(int duplicateGroupCount READ duplicateGroupCount NOTIFY duplicatesChanged)
@@ -82,7 +97,7 @@ public:
 
     bool scanning() const { return m_scanning; }
     bool cleaning() const { return m_cleaning; }
-    bool runningCommand() const { return m_runningCommand || m_updates.upgrading(); }
+    bool runningCommand() const { return m_runningCommand || m_updates.upgrading() || !m_store.installing().isEmpty(); }
     bool hasScanned() const { return m_hasScanned; }
     QString statusText() const { return m_statusText; }
     bool statusIsError() const { return m_statusIsError; }
@@ -118,12 +133,20 @@ public:
     QString netUpText() const { return m_netUpText; }
     QVariantList diskPartitions() const { return m_diskPartitions; }
     QVariantList listeningPorts() const { return m_listeningPorts; }
+    AppStore *store() { return &m_store; }
     SoftwareUpdates *updates() { return &m_updates; }
     QVariantList topProcesses() const { return m_topProcesses; }
     QStringList failedUnits() const { return m_failedUnits; }
 
     QString uiLanguage() const { return m_uiLanguage; }
     void setUiLanguage(const QString &language);
+    bool sidebarCollapsed() const { return m_sidebarCollapsed; }
+    void setSidebarCollapsed(bool collapsed);
+    int sidebarWidth() const { return m_sidebarWidth; }
+    static constexpr int sidebarMin() { return 176; }
+    static constexpr int sidebarMax() { return 320; }
+    static constexpr int sidebarDefault() { return 208; }
+    void setSidebarWidth(int width);
     double glassOpacity() const { return m_glassOpacity; }
     void setGlassOpacity(double value);
     double grainStrength() const { return m_grainStrength; }
@@ -147,15 +170,19 @@ public:
     Q_INVOKABLE void selectLowImpactOnly(bool selected);
     Q_INVOKABLE void setReviewingCleanup(bool reviewing) { m_reviewingCleanup = reviewing; }
     Q_INVOKABLE void cleanSelected(bool includeSensitive = false);
+    QVariantMap diskMap() const { return m_diskMap; }
+    bool analyzingDisk() const { return bool(m_diskCancel); }
+    Q_INVOKABLE void analyzeDisk(const QString &relative);
+    Q_INVOKABLE void cancelDiskAnalysis();
     Q_INVOKABLE void scanLargeFiles();
     Q_INVOKABLE void revealFile(const QString &path);
     Q_INVOKABLE void trashFile(const QString &path);
     Q_INVOKABLE void refreshHealth();
     Q_INVOKABLE void setMonitorPage(const QString &page);
     Q_INVOKABLE void terminateProcess(int pid, const QString &name);
-    Q_INVOKABLE void copyCommand(const QString &command);
     Q_INVOKABLE void runMaintenance(const QString &actionId, const QString &label);
-    Q_INVOKABLE void uninstallPackage(const QString &pkgName);
+    Q_INVOKABLE void installPackage(const QString &name);
+    Q_INVOKABLE void uninstallPackage(const QString &id);
     Q_INVOKABLE void checkSystemUpdates();
     Q_INVOKABLE void upgradeSoftware(const QString &id);
     Q_INVOKABLE void clearStatus();
@@ -187,6 +214,7 @@ public:
     static int computeHealthScore(double memUsedPct, double diskUsedPct, qint64 reclaimableBytes, int failedCount);
     static QVariantMap parseDesktopEntry(const QString &content, const QString &path);
     static QString setDesktopHidden(const QString &content, bool hidden);
+    static QSet<QString> ordinaryApps(const QString &leafFiles, const QString &root = {});
     static QVariantList parsePacmanApps(const QString &text, const QString &homeDir);
     static QVariantList findDuplicateGroups(const QString &rootDir, qint64 minBytes = 1024);
 
@@ -194,8 +222,12 @@ signals:
     void stateChanged();
     void statusChanged();
     void cleanupChanged();
+    void diskMapChanged();
+    void analyzingDiskChanged();
     void filesChanged();
     void healthChanged();
+    void performanceChanged();
+    void performanceRequested();
     void gpuChanged();
     void portsChanged();
     void processesChanged();
@@ -212,7 +244,8 @@ private:
     void setStatus(const QString &text, bool isError = false);
     void recomputeTotals();
     void runMonitorQuery(const QString &script, std::function<void(int, const QString &)> onDone);
-    void runShellAsync(const QString &script, std::function<void(int, const QString &)> onDone);
+    void runShellAsync(const QString &script, std::function<void(int, const QString &)> onDone,
+                       const QStringList &arguments = {});
     void loadSettings();
     void saveSettings() const;
     void applyTimers();
@@ -236,6 +269,8 @@ private:
     qint64 m_lastCleanedBytes = 0;
     int m_orphanCount = 0;
 
+    QVariantMap m_diskMap;
+    std::shared_ptr<std::atomic_bool> m_diskCancel;
     QVariantList m_largeFiles;
     qint64 m_largeFilesThresholdMb = 50;
 
@@ -258,6 +293,8 @@ private:
     QString m_netUpText = "0 B/s";
     QVariantList m_diskPartitions;
     QVariantList m_listeningPorts;
+    QJsonObject m_performance;
+    AppStore m_store;
     SoftwareUpdates m_updates;
     QVariantList m_topProcesses;
     QStringList m_failedUnits;
@@ -273,6 +310,8 @@ private:
     QString m_settingsFile;
     QJsonObject m_savedSettings;
     QString m_uiLanguage;
+    bool m_sidebarCollapsed = false;
+    int m_sidebarWidth = sidebarDefault();
     double m_glassOpacity = 0.56;
     double m_grainStrength = 0.50;
     int m_autoScanMinutes = 60;
@@ -287,6 +326,7 @@ private:
     bool m_scanningDuplicates = false;
     QVariantList m_duplicateGroups;
     qint64 m_duplicateSavingsBytes = 0;
+    unsigned m_appGeneration = 0;
     QVariantList m_installedApps;
     QVariantList m_privacyItems;
 };

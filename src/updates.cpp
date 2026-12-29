@@ -1,6 +1,8 @@
 #include "updates.h"
 
+#include <QFile>
 #include <QFileInfo>
+#include <memory>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
@@ -90,7 +92,7 @@ bool SoftwareUpdates::checking() const {
 
 bool SoftwareUpdates::failed() const {
     return std::any_of(m_sources.cbegin(), m_sources.cend(), [](const auto &s) {
-        return s.state == "error" || s.state == "failed" || s.state == "denied" || s.state == "remaining";
+        return s.state == "error" || s.state == "failed" || s.state == "remaining";
     });
 }
 
@@ -190,7 +192,7 @@ void SoftwareUpdates::upgrade(const QString &id) {
         return;
     for (int i = 0; i < m_sources.size(); ++i) {
         auto &source = m_sources[i];
-        if (id != source.id || source.state != "ready" || !source.authorized || source.items.isEmpty())
+        if (id != source.id || source.state != "ready" || source.items.isEmpty())
             continue;
         m_active = id;
         source.state = "installing";
@@ -200,17 +202,14 @@ void SoftwareUpdates::upgrade(const QString &id) {
             install(i);
             return;
         }
-        // An earlier check can go stale. Only inspect Omarchy's existing
-        // grant. Never create or extend it, and never prompt for a password.
+        if (!source.authorized) {
+            install(i);
+            return;
+        }
+        // If a previous grant expired, switch to interactive sudo.
         run("omarchy-sudo-passwordless", {"--active"}, 5000, [this, i](int status, const QByteArray &) {
-            if (status == 0) {
-                install(i);
-                return;
-            }
-            m_sources[i].authorized = false;
-            m_sources[i].state = "denied";
-            m_active.clear();
-            emit changed();
+            m_sources[i].authorized = status == 0;
+            install(i);
         });
         return;
     }
@@ -244,6 +243,46 @@ void SoftwareUpdates::install(int index) {
             check(i);
     };
     if (source.id == "system") {
+        if (!source.authorized) {
+            // A single-instance terminal can return before the command even
+            // starts. Track the shell inside it in a private per-run directory.
+            auto dir = std::make_shared<QTemporaryDir>();
+            const QString path = dir->filePath("status");
+            const QString script = QStringLiteral(R"sh(
+                echo "$$" > "$1" || exit 1
+                "$2" update -y
+                echo "$?" >> "$1"
+            )sh");
+            if (!dir->isValid() || !QFileInfo(m_bin + "omarchy").isExecutable()
+                || !QProcess::startDetached(m_bin + "xdg-terminal-exec",
+                    {"--", "/bin/sh", "-c", script, "sweep-update", path, m_bin + "omarchy"}, m_home)) {
+                finished(-1, {});
+                return;
+            }
+            auto *poll = new QTimer(this);
+            connect(poll, &QTimer::timeout, this, [poll, dir, path, finished, attempts = 0]() mutable {
+                QFile status(path);
+                if (status.open(QIODevice::ReadOnly)) {
+                    const auto lines = status.readAll().split('\n');
+                    if (lines.size() >= 3) {
+                        poll->stop();
+                        poll->deleteLater();
+                        finished(lines[1] == "0" ? 0 : -1, {});
+                        return;
+                    }
+                    if (lines.size() >= 2 && QFileInfo::exists("/proc/" + QString::fromLatin1(lines[0])))
+                        return;
+                }
+                // Allow startup time, but never time out a running upgrade.
+                if (++attempts >= 60) {
+                    poll->stop();
+                    poll->deleteLater();
+                    finished(-1, {});
+                }
+            });
+            poll->start(250);
+            return;
+        }
         // The user's service manager keeps the real update alive on window
         // loss. Omarchy owns the lock, snapshots, package work and migrations.
         run("systemd-run", {"--user", "--wait", "--collect", "--quiet", "--no-ask-password",

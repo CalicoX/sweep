@@ -1,0 +1,75 @@
+#!/bin/bash
+# Deploy to the current user's Omarchy desktop.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+./bin/test
+stage=$(mktemp -d "$PWD/build/deploy.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cmake --install build --prefix "$stage"
+archive="build/sweep-linux-$(uname -m).tar.zst"
+tar --zstd -cf "$stage/package.tar.zst" -C "$stage" bin share
+tar --zstd -df "$stage/package.tar.zst" -C "$stage"
+mv "$stage/package.tar.zst" "$archive"
+
+app="$HOME/.local/bin/sweep"
+clients() {
+    hyprctl clients -j | jq -r '.[] | select(.class == "sweep" and .mapped) | .pid'
+}
+# Hidden resident windows are absent from hyprctl clients.
+lock="${XDG_RUNTIME_DIR:?}/sweep-manager.sock.lock"
+if [[ -f $lock ]]; then
+    resident=$(head -n 1 "$lock")
+    while :; do
+        if "$stage/bin/sweep" --quit; then break; else result=$?; fi
+        [[ $result == 2 ]] || exit "$result"
+        sleep 2
+    done
+    for i in {1..100}; do
+        [[ -e /proc/$resident/exe ]] || break
+        sleep .1
+    done
+    [[ ! -e /proc/$resident/exe ]] || exit 1
+fi
+old=$(clients | sort -u)
+cmake --install build --prefix "$HOME/.local"
+cmp "$stage/bin/sweep" "$app"
+for pid in $old; do
+    # The old executable can be unlinked by installation. Respect a veto
+    # from Manager while a package transaction is in progress.
+    while [[ -d /proc/$pid ]]; do
+        exe=$(readlink "/proc/$pid/exe") || break
+        [[ $exe == "$app" || $exe == "$app (deleted)" ]] || break
+        hyprctl dispatch "hl.dsp.window.close({ window = \"pid:$pid\" })"
+        for i in {1..100}; do
+            [[ -d /proc/$pid ]] || break
+            sleep .2
+        done
+    done
+done
+unit="sweep-$(date +%s)-$$.service"
+systemd-run --user --collect --unit="$unit" "$app"
+for i in {1..100}; do
+    pid=$(systemctl --user show "$unit" -p MainPID --value)
+    if [[ /proc/$pid/exe -ef "$app" ]] && clients | grep -Fxq "$pid"; then
+        plugin="$HOME/.config/omarchy/plugins/stillpilot.manager"
+        source_dir="$HOME/.local/share/sweep/stillpilot.manager"
+        if [[ -d "$plugin" ]] && ! diff -qr "$source_dir" "$plugin" >/dev/null; then
+            cp -a "$source_dir/." "$plugin/"
+            omarchy-shell shell reloadPlugins
+        fi
+        # Refresh the shared material only where the Islands hook is installed.
+        bar="$HOME/.config/omarchy/plugins/stillpilot.islands"
+        if [[ -f "$bar/Bar.qml" ]] && grep -q 'function dressPopouts(' "$bar/Bar.qml"; then
+            for file in "$HOME/.local/share/sweep/bar/BarSheet.qml" "$source_dir/lens.frag.qsb"; do
+                if ! cmp -s "$file" "$bar/${file##*/}"; then
+                    install -m644 "$file" "$bar/"
+                fi
+            done
+        fi
+        echo "Installed $archive and started Sweep (PID $pid)."
+        exit 0
+    fi
+    sleep .1
+done
+echo "No Sweep window appeared for $unit" >&2
+exit 1
